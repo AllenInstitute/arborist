@@ -61,6 +61,9 @@ class Arborist(nn.Module):
         Transformer layers in GraphTransformer. Default is 3.
     graph_d_ff : int, optional
         GraphTransformer feed-forward dimension. Default is 128.
+    graph_n_local_layers : int, optional
+        Layers attending within each subtree, for "subtree" graph pooling;
+        see SubtreeGraphTransformer. Default is 1.
     graph_geom_scale : float, optional
         Reference length r0 (microns) for log compression in the positional
         encoding; see GlobalPE. Default is 10.0.
@@ -86,6 +89,7 @@ class Arborist(nn.Module):
         graph_geom_scale=10.0,
         graph_pooling="flat",
         output_dropout=0.1,
+        graph_n_local_layers=1,
     ):
         super().__init__()
         if graph_pooling not in POOLINGS:
@@ -103,6 +107,7 @@ class Arborist(nn.Module):
             "graph_geom_scale": graph_geom_scale,
             "graph_pooling": graph_pooling,
             "output_dropout": output_dropout,
+            "graph_n_local_layers": graph_n_local_layers,
         }
         self.curve_encoder = CurveEncoder(
             nodes_per_token=curve_nodes_per_token,
@@ -121,6 +126,7 @@ class Arborist(nn.Module):
                 geom_scale=graph_geom_scale,
                 n_heads=graph_n_heads,
                 n_layers=graph_n_layers,
+                n_local_layers=graph_n_local_layers,
             )
         else:
             self.graph_transformer = GraphTransformer(
@@ -230,20 +236,14 @@ class ArboristEncoder(nn.Module):
     ----------
     curve_latent_dim : int, optional
         Arborist latent dimension; see Arborist. Default is 64.
-    readout : str, optional
-        "cls" or "cls+root_curves" (CLS plus mean root curve embedding).
-        Default is "cls+root_curves".
     **arborist_kwargs
         Forwarded to Arborist.
     """
 
-    def __init__(self, curve_latent_dim=64, readout="cls+root_curves", **arborist_kwargs):
+    def __init__(self, curve_latent_dim=64, **arborist_kwargs):
         super().__init__()
-        if readout not in ("cls", "cls+root_curves"):
-            raise ValueError(f"Unknown readout: {readout}")
-        self.config = {"curve_latent_dim": curve_latent_dim, "readout": readout, **arborist_kwargs}
-        self.readout = readout
-        self.embed_dim = 2 * curve_latent_dim if readout == "cls+root_curves" else curve_latent_dim
+        self.config = {"curve_latent_dim": curve_latent_dim, **arborist_kwargs}
+        self.embed_dim = curve_latent_dim
         self.arborist = Arborist(curve_latent_dim=curve_latent_dim, **arborist_kwargs)
 
     @torch._dynamo.disable
@@ -262,10 +262,7 @@ class ArboristEncoder(nn.Module):
         with torch.amp.autocast("cuda", enabled=False):
             z = []
             for tree_sample in tree_samples:
-                z_tree, z_curves = self.arborist.encode(tree_sample)
-                if self.readout == "cls+root_curves":
-                    idx = list(tree_sample.root_curve_indices or range(len(z_curves)))
-                    z_tree = torch.cat([z_tree, z_curves[idx].mean(dim=0)])
+                z_tree, _ = self.arborist.encode(tree_sample)
                 z.append(z_tree)
         return torch.stack(z)
 
