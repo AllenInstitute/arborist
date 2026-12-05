@@ -156,6 +156,10 @@ class SubtreeGraphTransformer(GraphTransformer):
     n_layers : int, optional
         Stage-2 layers, attending between the root and the subtrees.
         Default is 3.
+    n_local_layers : int, optional
+        Stage-1 layers, attending within each subtree. Only the last one's
+        class token is read out, so curves contextualize each other only
+        when there are at least two. Default is 1.
     """
 
     def __init__(
@@ -166,11 +170,15 @@ class SubtreeGraphTransformer(GraphTransformer):
         geom_scale=10.0,
         n_heads=4,
         n_layers=3,
+        n_local_layers=1,
     ):
         super().__init__(latent_dim, d_ff, dropout, geom_scale, n_heads, n_layers)
         self.n_heads = n_heads
         self.subtree_cls = nn.Parameter(torch.zeros(latent_dim))
-        self.local_layer = GraphTransformerLayer(latent_dim, n_heads, d_ff, dropout)
+        self.local_layers = nn.ModuleList([
+            GraphTransformerLayer(latent_dim, n_heads, d_ff, dropout)
+            for _ in range(n_local_layers)
+        ])
         self.broadcast = nn.Sequential(
             nn.LayerNorm(latent_dim),
             nn.Linear(latent_dim, latent_dim),
@@ -212,7 +220,8 @@ class SubtreeGraphTransformer(GraphTransformer):
         h = x[tokens]
         h[:, 0] = self.subtree_cls + pe[roots]
         bias = self._gather_bias(attn_bias, tokens, padding)
-        h = self.local_layer(h, bias)
+        for layer in self.local_layers:
+            h = layer(h, bias)
         subtrees = h[:, 0]                                     # (S, d)
 
         # Stage 2: the root attends with the subtree class tokens
