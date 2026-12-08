@@ -139,7 +139,7 @@ class Arborist(nn.Module):
                 n_heads=graph_n_heads,
                 n_layers=graph_n_layers,
             )
-        self.cls_token = nn.Parameter(torch.zeros(curve_latent_dim))
+        self.cls_token = nn.Parameter(torch.randn(curve_latent_dim) * 0.02)
 
     @torch._dynamo.disable
     def encode(self, tree_samples):

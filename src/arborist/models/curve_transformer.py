@@ -63,7 +63,7 @@ class CurveEncoder(nn.Module):
 
         # Instance attributes
         self.nodes_per_token = nodes_per_token
-        self.cls_token = nn.Parameter(torch.randn(1, 1, d_token))
+        self.cls_token = nn.Parameter(torch.randn(1, 1, d_token) * 0.02)
         self.segment_proj = nn.Linear(nodes_per_token * 3 + 1, d_token)
 
         # Architecture
@@ -72,6 +72,8 @@ class CurveEncoder(nn.Module):
             nhead=n_heads,
             dim_feedforward=d_ff,
             dropout=dropout,
+            activation="gelu",
+            norm_first=True,
             batch_first=True,
         )
         self.transformer = nn.TransformerEncoder(

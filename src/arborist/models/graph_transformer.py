@@ -183,7 +183,7 @@ class SubtreeGraphTransformer(GraphTransformer):
         n_local_layers=1,
     ):
         super().__init__(latent_dim, d_ff, dropout, geom_scale, n_heads, n_layers)
-        self.subtree_cls = nn.Parameter(torch.randn(latent_dim))
+        self.subtree_cls = nn.Parameter(torch.randn(latent_dim) * 0.02)
         self.local_layers = nn.ModuleList([
             GraphTransformerLayer(latent_dim, n_heads, d_ff, dropout)
             for _ in range(n_local_layers)
