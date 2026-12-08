@@ -8,8 +8,63 @@ Code for applying data augmentation to 3D space curves.
 
 """
 
-import numpy as np
+import dataclasses
 import random
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+
+def _sample_rotation_matrix(max_angle=np.pi):
+    """Samples a 3x3 rotation matrix (Haar-uniform on SO(3) when max_angle >= pi)."""
+    if max_angle >= np.pi:
+        return Rotation.random().as_matrix()
+    axis = np.random.randn(3)
+    axis /= np.linalg.norm(axis)
+    angle = random.uniform(-max_angle, max_angle)
+    return Rotation.from_rotvec(axis * angle).as_matrix()
+
+
+class TreeSampleTransforms:
+    """
+    Applies random 3D rotation, mirroring, and Gaussian jitter directly to a
+    precomputed TreeSample.
+
+    Topology and tree distances (hops, cable, rel_hops, rel_cable, parents) are
+    invariant to rigid transforms and are shared without copying; only the curve
+    finite differences and root-frame endpoints are rotated/mirrored.
+    """
+
+    def __init__(self, max_angle=np.pi, sigma=0.5, p=0.5):
+        self.max_angle = max_angle
+        self.sigma = sigma
+        self.p = p
+
+    def __call__(self, tree_sample):
+        mat = np.eye(3, dtype=np.float32)
+        if random.random() <= self.p:
+            mat = _sample_rotation_matrix(self.max_angle).astype(np.float32)
+
+        for axis in (0, 1, 2):
+            if random.random() <= self.p:
+                mat[axis] = -mat[axis]
+
+        mt = mat.T
+        add_jitter = self.sigma > 0 and random.random() <= self.p
+        curves = []
+        for c in tree_sample.curves:
+            rot_c = (np.asarray(c, dtype=np.float32) @ mt)
+            if add_jitter and len(rot_c) > 1:
+                rot_c = rot_c.copy()
+                rot_c[1:] += np.random.normal(
+                    0.0, self.sigma, size=rot_c[1:].shape
+                ).astype(np.float32)
+            curves.append(rot_c)
+
+        endpoints = tree_sample.endpoints @ mt
+        return dataclasses.replace(
+            tree_sample, curves=curves, endpoints=endpoints
+        )
 
 
 class GraphTransforms:
@@ -195,10 +250,7 @@ class RandomRotation3D:
         """
         if random.random() > self.p:
             return curve
-        axis = np.random.randn(3)
-        axis /= np.linalg.norm(axis)
-        angle = random.uniform(-self.max_angle, self.max_angle)
-        R = self._rotation_matrix(axis, angle)
+        R = _sample_rotation_matrix(self.max_angle)
         centroid = curve.mean(axis=0)
         return (curve - centroid) @ R.T + centroid
 
