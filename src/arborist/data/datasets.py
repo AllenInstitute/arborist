@@ -249,7 +249,6 @@ def build_tree_sample(curves, topo_edge_index, target=None):
     pos = np.zeros((n_topo, 3))
     hops = np.zeros(n_topo, dtype=np.float32)
     cable = np.zeros(n_topo, dtype=np.float32)
-    ancestors = np.eye(n_topo, dtype=bool)
     visited = np.zeros(n_topo, dtype=bool)
     visited[0] = True
     for k, (p, d) in enumerate(topo_idx):
@@ -263,7 +262,6 @@ def build_tree_sample(curves, topo_edge_index, target=None):
         pos[d] = pos[p] + steps.sum(axis=0)
         hops[d] = hops[p] + 1
         cable[d] = cable[p] + np.linalg.norm(steps, axis=1).sum()
-        ancestors[d] |= ancestors[p]
 
     # Tokens: the root, then each curve. Global arrays anchor at the proximal
     # node; relative arrays anchor at the distal node, which is unique per curve.
@@ -271,8 +269,8 @@ def build_tree_sample(curves, topo_edge_index, target=None):
     distal = np.concatenate([[0], topo_idx[:, 1]])
     endpoints = np.stack([pos[proximal], pos[distal]], axis=1)
 
-    # Lowest common ancestor of each token pair: the deepest shared ancestor
-    lca = _lowest_common_ancestors(ancestors, hops)[distal][:, distal]  # (T, T)
+    # Lowest common ancestor of each token pair in O(n^2) time and memory
+    lca = _lowest_common_ancestors(topo_idx, n_topo)[distal][:, distal]  # (T, T)
     up, down = hops[distal][:, None] - hops[lca], hops[distal][None, :] - hops[lca]
     rel_hops = np.stack([up, down], axis=-1)
     up, down = cable[distal][:, None] - cable[lca], cable[distal][None, :] - cable[lca]
@@ -297,43 +295,25 @@ def build_tree_sample(curves, topo_edge_index, target=None):
     )
 
 
-def _lowest_common_ancestors(ancestors, depths):
+def _lowest_common_ancestors(topo_idx, n_topo):
     """
-    Lowest common ancestor of every pair of nodes in a rooted tree.
+    Lowest common ancestor of every pair of nodes in a rooted tree in O(n^2)
+    time and memory.
 
-    Lists each node's ancestor chain by depth, then counts how many depths
-    two chains agree on: that count minus one is the depth of their lowest
-    common ancestor. Costs O(n^2 * depth) time and memory, rather than the
-    O(n^3) of intersecting full ancestor sets.
-
-    Parameters
-    ----------
-    ancestors : numpy.ndarray
-        Shape (n, n) bool. ancestors[v, u] is True if u is v or on v's path
-        to the root.
-    depths : numpy.ndarray
-        Shape (n,). Depth of each node; the root is 0.
-
-    Returns
-    -------
-    numpy.ndarray
-        Shape (n, n) int64. lca[i, j] is the deepest common ancestor of i
-        and j.
+    Walks ``topo_idx`` in parent-first order: when child ``d`` attaches to
+    parent ``p``, ``d`` is a leaf with respect to all previously seen nodes
+    ``s``, so ``lca[d, s] = lca[p, s]`` and ``lca[d, d] = d``.
     """
-    n = len(depths)
-    depths = depths.astype(np.int64)
-    max_depth = int(depths.max())
-
-    # chain[v, d] is v's ancestor at depth d; padding past depth(v) is a
-    # unique negative id per node so it never matches another node's chain.
-    chain = np.full((n, max_depth + 1), 0, dtype=np.int64)
-    chain -= np.arange(1, n + 1)[:, None]
-    v_idx, u_idx = np.nonzero(ancestors)
-    chain[v_idx, depths[u_idx]] = u_idx
-
-    depth_lca = (chain[:, None, :] == chain[None, :, :]).sum(axis=-1) - 1
-    np.fill_diagonal(depth_lca, depths)
-    return chain[np.arange(n)[:, None], depth_lca]
+    lca = np.zeros((n_topo, n_topo), dtype=np.int64)
+    seen = np.empty(n_topo, dtype=np.int64)
+    seen[0] = 0
+    for k, (p, d) in enumerate(topo_idx):
+        s = seen[:k + 1]
+        lca[d, s] = lca[p, s]
+        lca[s, d] = lca[s, p]
+        lca[d, d] = d
+        seen[k + 1] = d
+    return lca
 
 
 class DatasetCollection(Dataset):

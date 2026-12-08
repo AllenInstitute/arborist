@@ -65,39 +65,40 @@ class GlobalPE(nn.Module):
         )
 
     def placement(self, endpoints):
-        """(n, 2, 3) proximal/distal xyz -> (n, 6) log-radial positions."""
-        return log_radial(endpoints, self.geom_scale).reshape(endpoints.shape[0], 6)
+        """(..., 2, 3) proximal/distal xyz -> (..., 6) log-radial positions."""
+        return log_radial(endpoints, self.geom_scale).flatten(-2)
 
     def topological_distance(self, hops):
-        """(n,) curves from root to proximal endpoint -> (n, 1) log-compressed."""
-        return torch.log1p(hops).unsqueeze(1)
+        """(...,) curves from root to proximal endpoint -> (..., 1) log-compressed."""
+        return torch.log1p(hops).unsqueeze(-1)
 
     def geometric_distance(self, cable):
-        """(n,) cable from root to proximal endpoint -> (n, 1) log-compressed."""
-        return torch.log1p(cable / self.geom_scale).unsqueeze(1)
+        """(...,) cable from root to proximal endpoint -> (..., 1) log-compressed."""
+        return torch.log1p(cable / self.geom_scale).unsqueeze(-1)
 
     def forward(self, endpoints, hops, cable):
         """
         Parameters
         ----------
         endpoints : torch.Tensor
-            Shape (n, 2, 3). Proximal and distal endpoint xyz per token.
+            Shape (..., n, 2, 3). Proximal and distal endpoint xyz per token,
+            with any leading batch dimensions.
         hops : torch.Tensor
-            Shape (n,). Curves from the root to the proximal endpoint.
+            Shape (..., n). Curves from the root to the proximal endpoint.
         cable : torch.Tensor
-            Shape (n,). Cable length (microns) from the root to the proximal
-            endpoint.
+            Shape (..., n). Cable length (microns) from the root to the
+            proximal endpoint.
 
         Returns
         -------
         torch.Tensor
-            Shape (n, latent_dim).
+            Shape (..., n, latent_dim).
         """
         return self.proj(torch.cat([
             self.placement(endpoints),
             self.topological_distance(hops),
             self.geometric_distance(cable),
-        ], dim=1))
+        ], dim=-1))
 
 
 class RelativePE(nn.Module):
@@ -138,15 +139,15 @@ class RelativePE(nn.Module):
         )
 
     def placement(self, anchors):
-        """(n, 3) anchor xyz -> (n, n, 3) log-radial vectors from i to j."""
-        return log_radial(anchors[None, :, :] - anchors[:, None, :], self.geom_scale)
+        """(..., n, 3) anchor xyz -> (..., n, n, 3) log-radial vectors from i to j."""
+        return log_radial(anchors.unsqueeze(-3) - anchors.unsqueeze(-2), self.geom_scale)
 
     def topological_distance(self, rel_hops):
-        """(n, n, 2) (upstream, downstream) hops -> log-compressed."""
+        """(..., n, n, 2) (upstream, downstream) hops -> log-compressed."""
         return torch.log1p(rel_hops)
 
     def geometric_distance(self, rel_cable):
-        """(n, n, 2) (upstream, downstream) cable -> log-compressed."""
+        """(..., n, n, 2) (upstream, downstream) cable -> log-compressed."""
         return torch.log1p(rel_cable / self.geom_scale)
 
     def forward(self, anchors, rel_hops, rel_cable):
@@ -154,19 +155,20 @@ class RelativePE(nn.Module):
         Parameters
         ----------
         anchors : torch.Tensor
-            Shape (n, 3). Distal endpoint xyz per token (origin for the root).
+            Shape (..., n, 3). Distal endpoint xyz per token (origin for the
+            root), with any leading batch dimensions.
         rel_hops, rel_cable : torch.Tensor
-            Shape (n, n, 2). (upstream, downstream) hops and cable between
+            Shape (..., n, n, 2). (upstream, downstream) hops and cable between
             every ordered pair of tokens.
 
         Returns
         -------
         torch.Tensor
-            Shape (n_heads, n, n) attention bias.
+            Shape (..., n_heads, n, n) attention bias.
         """
         pair = torch.cat([
             self.placement(anchors),
             self.topological_distance(rel_hops),
             self.geometric_distance(rel_cable),
         ], dim=-1)
-        return self.proj(pair).permute(2, 0, 1)
+        return self.proj(pair).movedim(-1, -3)
