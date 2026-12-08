@@ -5,11 +5,13 @@ Created on Mon Aug 6 17:00:00 2026
 @email: anna.grim@alleninstitute.org
 
 End-to-end Arborist model for neuron morphology encoding. ``Arborist``
-encodes one TreeSample into a global and per-curve embeddings;
-``ArboristEncoder`` encodes a batch and reads out one vector per tree sample.
+encodes a batch of TreeSamples into global and per-curve embeddings;
+``ArboristEncoder`` wraps it as an embedding module that reads out one vector
+per tree sample.
 
 """
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -140,78 +142,114 @@ class Arborist(nn.Module):
         self.cls_token = nn.Parameter(torch.zeros(curve_latent_dim))
 
     @torch._dynamo.disable
-    def encode(self, tree_sample):
+    def encode(self, tree_samples):
         """
-        Encodes a TreeSample into per-curve and global tree embeddings.
+        Encodes a batch of TreeSamples into per-curve and global tree
+        embeddings. All curves of the batch go through the curve encoder in
+        one call; the trees are then zero-padded to the largest one for the
+        graph transformer.
 
         Parameters
         ----------
-        tree_sample : TreeSample
-            A rooted subgraph as returned by GraphDataset.__getitem__.
+        tree_samples : List[TreeSample]
+            Rooted subgraphs as returned by GraphDataset.__getitem__.
 
         Returns
         -------
         z_tree : torch.Tensor
-            Shape (curve_latent_dim,) — global tree embedding from the CLS token
-            after graph contextualization.
+            Shape (B, curve_latent_dim) — global tree embedding from the root
+            token after graph contextualization.
         z_curves : torch.Tensor
-            Shape (n_curves, curve_latent_dim) — per-curve embeddings after the
-            GraphTransformer contextualizes each curve by its neighbors.
+            Shape (B, n_max, curve_latent_dim) — per-curve embeddings after
+            the graph transformer contextualizes each curve by its neighbors,
+            zero-padded to the most curves in the batch.
+        padding : torch.Tensor
+            Shape (B, n_max) bool, True at padded curves.
         """
         device = next(self.parameters()).device
+        d = self.config["curve_latent_dim"]
+        n_curves = [len(ts.curves) for ts in tree_samples]
+        B, n_max = len(tree_samples), max(n_curves)
+        if n_max == 0:
+            return (
+                torch.zeros(B, d, device=device),
+                torch.zeros(B, 1, d, device=device),
+                torch.ones(B, 1, dtype=torch.bool, device=device),
+            )
 
-        if not tree_sample.curves:
-            empty = torch.zeros(self.config["curve_latent_dim"], device=device)
-            return empty, empty.unsqueeze(0)
-
-        # Embed each curve independently via the sequence transformer
+        # Embed every curve of the batch independently via the sequence transformer
         diffs, mask = collate_curves(
-            tree_sample.curves, min_len=self.curve_encoder.nodes_per_token, device=device
+            [c for ts in tree_samples for c in ts.curves],
+            min_len=self.curve_encoder.nodes_per_token,
+            device=device,
         )
         z, _ = self.curve_encoder(diffs, mask)
 
-        # Prepend the CLS token as token 0 (the root), matching the token
-        # order of the tree sample's positional arrays
-        def t(x):
-            return torch.as_tensor(x, dtype=torch.float32, device=device)
+        # Pad the trees to T = 1 + n_max tokens, the root (CLS) token first,
+        # matching the token order of the tree samples' positional arrays
+        T = 1 + n_max
+        x = z.new_zeros(B, T, d)
+        x[:, 0] = self.cls_token
+        padding = torch.ones(B, T, dtype=torch.bool, device=device)
+        offset = 0
+        for b, n in enumerate(n_curves):
+            x[b, 1:n + 1] = z[offset:offset + n]
+            padding[b, :n + 1] = False
+            offset += n
+        positions = self._pad_positions(tree_samples, T, device)
 
         kwargs = {}
         if self.config["graph_pooling"] == "subtree":
-            subtree_of, roots = self.subtrees(tree_sample)
-            kwargs["subtree_of"] = torch.as_tensor(subtree_of, device=device)
-            kwargs["roots"] = torch.as_tensor(roots, device=device)
+            kwargs["subtree_of"], kwargs["roots"] = self._pad_subtrees(tree_samples, T, device)
+        z_out = self.graph_transformer(x, padding=padding, **positions, **kwargs)
+        return z_out[:, 0], z_out[:, 1:], padding[:, 1:]
 
-        z_out = self.graph_transformer(
-            torch.cat([self.cls_token.unsqueeze(0), z], dim=0),
-            endpoints=t(tree_sample.endpoints),
-            hops=t(tree_sample.hops),
-            cable=t(tree_sample.cable),
-            rel_hops=t(tree_sample.rel_hops),
-            rel_cable=t(tree_sample.rel_cable),
-            **kwargs,
-        )
+    @staticmethod
+    def _pad_positions(tree_samples, T, device):
+        """Zero-pads the positional arrays of the tree samples to T tokens."""
+        B = len(tree_samples)
+        arrays = {
+            "endpoints": np.zeros((B, T, 2, 3), dtype=np.float32),
+            "hops": np.zeros((B, T), dtype=np.float32),
+            "cable": np.zeros((B, T), dtype=np.float32),
+            "rel_hops": np.zeros((B, T, T, 2), dtype=np.float32),
+            "rel_cable": np.zeros((B, T, T, 2), dtype=np.float32),
+        }
+        for b, ts in enumerate(tree_samples):
+            n = 1 + len(ts.curves)
+            arrays["endpoints"][b, :n] = ts.endpoints
+            arrays["hops"][b, :n] = ts.hops
+            arrays["cable"][b, :n] = ts.cable
+            arrays["rel_hops"][b, :n, :n] = ts.rel_hops
+            arrays["rel_cable"][b, :n, :n] = ts.rel_cable
+        return {k: torch.from_numpy(v).to(device) for k, v in arrays.items()}
 
-        # CLS token output is the global tree embedding; remaining nodes are per-curve
-        z_tree = z_out[0]
-        z_curves = z_out[1:]
-        return z_tree, z_curves
-
-    def subtrees(self, tree_sample):
+    @staticmethod
+    def _pad_subtrees(tree_samples, T, device):
         """
-        Partitions the tree sample's curves into the subtrees used by
-        subtree pooling; see partition_curves.
+        Partitions each tree sample's curves into subtrees (see
+        partition_curves) and pads the results to the batch.
 
         Returns
         -------
-        subtree_of : numpy.ndarray
-            Shape (T,) int. Subtree of each token, -1 for the root.
-        roots : numpy.ndarray
-            Shape (S,) int. Root-adjacent curve token of each subtree.
+        subtree_of : torch.Tensor
+            Shape (B, T) long. Subtree of each token, -1 for the root and
+            padding.
+        roots : torch.Tensor
+            Shape (B, S_max) long. Root-adjacent curve token of each subtree,
+            -1 padded.
         """
-        return partition_curves(tree_sample.parents)
+        parts = [partition_curves(ts.parents) for ts in tree_samples]
+        B, S = len(parts), max(len(roots) for _, roots in parts)
+        subtree_of = np.full((B, T), -1, dtype=np.int64)
+        roots = np.full((B, S), -1, dtype=np.int64)
+        for b, (sub, r) in enumerate(parts):
+            subtree_of[b, :len(sub)] = sub
+            roots[b, :len(r)] = r
+        return torch.from_numpy(subtree_of).to(device), torch.from_numpy(roots).to(device)
 
-    def forward(self, tree_sample):
-        return self.encode(tree_sample)
+    def forward(self, tree_samples):
+        return self.encode(tree_samples)
 
     def save(self, path):
         torch.save(
@@ -260,11 +298,8 @@ class ArboristEncoder(nn.Module):
             Shape (B, embed_dim), on this module's device.
         """
         with torch.amp.autocast("cuda", enabled=False):
-            z = []
-            for tree_sample in tree_samples:
-                z_tree, _ = self.arborist.encode(tree_sample)
-                z.append(z_tree)
-        return torch.stack(z)
+            z_tree, _, _ = self.arborist.encode(tree_samples)
+        return z_tree
 
     def save(self, path):
         torch.save(

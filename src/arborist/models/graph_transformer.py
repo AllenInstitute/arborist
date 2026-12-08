@@ -4,9 +4,10 @@ Created on Mon Aug 6 17:00:00 2026
 @author: Anna Grim
 @email: anna.grim@alleninstitute.org
 
-Transformers over curve embeddings, one token per curve plus the root.
-GraphTransformer attends over all tokens; SubtreeGraphTransformer attends
-within each subtree, then between the subtrees and the root.
+Transformers over curve embeddings, one token per curve plus the root, for a
+padded batch of trees. GraphTransformer attends over all tokens of a tree;
+SubtreeGraphTransformer attends within each subtree, then between the
+subtrees and the root.
 
 """
 
@@ -33,6 +34,7 @@ class GraphTransformer(nn.Module):
         n_layers=3,
     ):
         super().__init__()
+        self.n_heads = n_heads
         self.global_pe = GlobalPE(latent_dim, geom_scale=geom_scale)
         self.relative_pe = RelativePE(n_heads, geom_scale=geom_scale)
         self.layers = nn.ModuleList([
@@ -41,31 +43,35 @@ class GraphTransformer(nn.Module):
         ])
         self.norm = nn.LayerNorm(latent_dim)
 
-    def forward(self, x, endpoints, hops, cable, rel_hops, rel_cable):
+    def forward(self, x, endpoints, hops, cable, rel_hops, rel_cable, padding):
         """
         Parameters
         ----------
         x : torch.Tensor
-            Shape (n, latent_dim). One embedding per token.
+            Shape (B, T, latent_dim). Root token first, then one per curve,
+            zero-padded to the largest tree.
         endpoints, hops, cable : torch.Tensor
             Per-token inputs to GlobalPE; see its forward.
         rel_hops, rel_cable : torch.Tensor
             Pairwise inputs to RelativePE; see its forward.
+        padding : torch.Tensor
+            Shape (B, T) bool, True at padded tokens.
 
         Returns
         -------
         torch.Tensor
-            Shape (n, latent_dim).
+            Shape (B, T, latent_dim). Root output is the global tree embedding.
         """
         x = x + self.global_pe(endpoints, hops, cable)
-        attn_bias = self.relative_pe(endpoints[:, 1], rel_hops, rel_cable)
+        attn_bias = self.relative_pe(endpoints[..., 1, :], rel_hops, rel_cable)
+        attn_bias = mask_keys(attn_bias, padding)
         for layer in self.layers:
             x = layer(x, attn_bias)
         return self.norm(x)
 
 
 class GraphTransformerLayer(nn.Module):
-    """One pre-norm self-attention + FFN layer over the (n, latent_dim) token set."""
+    """One pre-norm self-attention + FFN layer over (B, n, latent_dim) token sets."""
 
     def __init__(self, latent_dim, n_heads, d_ff, dropout=0.1):
         super().__init__()
@@ -87,22 +93,26 @@ class GraphTransformerLayer(nn.Module):
         Parameters
         ----------
         x : torch.Tensor
-            Shape (n, latent_dim), or (B, n, latent_dim) for B independent
-            token sets.
+            Shape (B, n, latent_dim).
         attn_bias : torch.Tensor
-            Shape (n_heads, n, n) float, or (B * n_heads, n, n) for batched
-            input, added to the attention logits.
+            Shape (B * n_heads, n, n) float, added to the attention logits;
+            -inf masks a key.
         """
         h = self.norm1(x)
-        unbatched = h.dim() == 2
-        if unbatched:
-            h = h.unsqueeze(0)                         # (1, n, latent_dim)
-        h, _ = self.attn(h, h, h, attn_mask=attn_bias)
-        if unbatched:
-            h = h.squeeze(0)
+        h, _ = self.attn(h, h, h, attn_mask=attn_bias, need_weights=False)
         x = x + self.dropout(h)
         x = x + self.dropout(self.ff(self.norm2(x)))
         return x
+
+
+def mask_keys(attn_bias, padding):
+    """
+    Masks padded keys in a (B, H, n, n) bias and flattens it to the
+    (B * H, n, n) attention mask nn.MultiheadAttention takes. Token 0 of each
+    row set is never padded, so no query row is fully masked.
+    """
+    attn_bias = attn_bias.masked_fill(padding[:, None, None, :], float("-inf"))
+    return attn_bias.flatten(0, 1)
 
 
 def partition_curves(parents):
@@ -173,8 +183,7 @@ class SubtreeGraphTransformer(GraphTransformer):
         n_local_layers=1,
     ):
         super().__init__(latent_dim, d_ff, dropout, geom_scale, n_heads, n_layers)
-        self.n_heads = n_heads
-        self.subtree_cls = nn.Parameter(torch.zeros(latent_dim))
+        self.subtree_cls = nn.Parameter(torch.randn(latent_dim))
         self.local_layers = nn.ModuleList([
             GraphTransformerLayer(latent_dim, n_heads, d_ff, dropout)
             for _ in range(n_local_layers)
@@ -188,84 +197,106 @@ class SubtreeGraphTransformer(GraphTransformer):
         )
 
     def forward(
-        self, x, endpoints, hops, cable, rel_hops, rel_cable, subtree_of, roots
+        self, x, endpoints, hops, cable, rel_hops, rel_cable, padding,
+        subtree_of, roots,
     ):
         """
         Parameters
         ----------
         x : torch.Tensor
-            Shape (T, latent_dim). Root token first, then one per curve.
+            Shape (B, T, latent_dim). Root token first, then one per curve,
+            zero-padded to the largest tree.
         endpoints, hops, cable : torch.Tensor
             Per-token inputs to GlobalPE; see its forward.
         rel_hops, rel_cable : torch.Tensor
             Pairwise inputs to RelativePE; see its forward.
+        padding : torch.Tensor
+            Shape (B, T) bool, True at padded tokens.
         subtree_of : torch.Tensor
-            Shape (T,) long. Subtree of each token, -1 for the root.
+            Shape (B, T) long. Subtree of each token within its tree; -1 for
+            the root and padding.
         roots : torch.Tensor
-            Shape (S,) long. Root-adjacent curve token of each subtree.
+            Shape (B, S) long. Root-adjacent curve token of each subtree,
+            -1 padded to the tree with the most subtrees.
 
         Returns
         -------
         torch.Tensor
-            Shape (T, latent_dim). Root output is the global tree embedding.
+            Shape (B, T, latent_dim). Root output is the global tree embedding.
         """
+        B, T, _ = x.shape
         pe = self.global_pe(endpoints, hops, cable)
         x = x + pe
-        attn_bias = self.relative_pe(endpoints[:, 1], rel_hops, rel_cable)
+        bias = self.relative_pe(endpoints[..., 1, :], rel_hops, rel_cable)
+        bias = bias.permute(0, 2, 3, 1)                        # (B, T, T, H)
+
+        # Number the subtrees of the whole batch and address tokens flat
+        has_subtree = roots >= 0                                # (B, S)
+        tree_of, _ = has_subtree.nonzero(as_tuple=True)         # (N,)
+        subtree_id = torch.full_like(roots, -1)
+        subtree_id[has_subtree] = torch.arange(len(tree_of), device=x.device)
+        token_subtree = torch.where(
+            subtree_of >= 0, subtree_id.gather(1, subtree_of.clamp(min=0)), -1
+        ).flatten()                                             # (B * T,)
+        flat = x.flatten(0, 1)
+        root_tokens = (tree_of * T + roots[has_subtree])        # (N,)
 
         # Stage 1: each subtree is a padded row led by its class token
-        members, padding = self._pad_subtrees(subtree_of, len(roots))
-        tokens = torch.cat([roots[:, None], members], dim=1)   # (S, m+1)
-        padding = torch.cat([padding[:, :1] & False, padding], dim=1)
-        h = x[tokens]
-        h[:, 0] = self.subtree_cls + pe[roots]
-        bias = self._gather_bias(attn_bias, tokens, padding)
+        members, member_pad = self._pad_subtrees(token_subtree, len(tree_of))
+        tokens = torch.cat([root_tokens[:, None], members], dim=1)   # (N, m+1)
+        row_pad = torch.cat([member_pad[:, :1] & False, member_pad], dim=1)
+        h = flat[tokens]
+        h[:, 0] = self.subtree_cls + pe.flatten(0, 1)[root_tokens]
+        local = tokens % T
+        local_bias = bias[tree_of[:, None, None], local[:, :, None], local[:, None, :]]
         for layer in self.local_layers:
-            h = layer(h, bias)
-        subtrees = h[:, 0]                                     # (S, d)
+            h = layer(h, mask_keys(local_bias.permute(0, 3, 1, 2), row_pad))
+        subtrees = h[:, 0]                                      # (N, d)
 
-        # Stage 2: the root attends with the subtree class tokens
-        sel = torch.cat([roots.new_zeros(1), roots])
-        g = torch.cat([x[:1], subtrees], dim=0)
-        g_bias = attn_bias[:, sel[:, None], sel[None, :]]
+        # Stage 2: each root attends with its subtree class tokens
+        g = x.new_zeros(B, 1 + roots.shape[1], x.shape[2])
+        g[:, 0] = x[:, 0]
+        g[:, 1:][has_subtree] = subtrees
+        g_pad = torch.cat([has_subtree[:, :1] & False, ~has_subtree], dim=1)
+        sel = torch.cat([roots.new_zeros(B, 1), roots.clamp(min=0)], dim=1)
+        trees = torch.arange(B, device=x.device)
+        g_bias = bias[trees[:, None, None], sel[:, :, None], sel[:, None, :]]
+        g_bias = mask_keys(g_bias.permute(0, 3, 1, 2), g_pad)
         for layer in self.layers:
             g = layer(g, g_bias)
 
         # Broadcast subtree context back down to the curve tokens
-        keep = ~padding[:, 1:]
+        keep = ~member_pad
         order = members[keep]
-        out = x.new_empty(x.shape)
-        out[0] = g[0]
-        out[order] = h[:, 1:][keep] + self.broadcast(g[1:][subtree_of[order]])
-        return self.norm(out)
-
-    def _gather_bias(self, attn_bias, tokens, padding):
-        """
-        Restricts the (n_heads, T, T) attention bias to each padded subtree,
-        masking padded keys, as one (S * n_heads, m, m) attention mask.
-        """
-        S, m = tokens.shape
-        bias = attn_bias[:, tokens[:, :, None], tokens[:, None, :]]
-        bias = bias.permute(1, 0, 2, 3)                        # (S, H, m, m)
-        masked = padding[:, None, None, :].expand(-1, self.n_heads, m, -1)
-        return bias.masked_fill(masked, float("-inf")).flatten(0, 1)
+        out = torch.zeros_like(flat)
+        out[trees * T] = g[:, 0]
+        context = g[:, 1:][has_subtree][token_subtree[order]]
+        out[order] = h[:, 1:][keep] + self.broadcast(context)
+        return self.norm(out.view(B, T, -1))
 
     @staticmethod
-    def _pad_subtrees(subtree_of, n_subtrees):
+    def _pad_subtrees(token_subtree, n_subtrees):
         """
-        Indexes the tokens of each subtree into a padded (S, m) matrix, where
-        padding slots point at token 0 and are flagged in the mask.
+        Indexes the member tokens of each subtree into a padded (N, m) matrix
+        of flat token indices, where padding slots point at token 0 and are
+        flagged in the mask.
+
+        Parameters
+        ----------
+        token_subtree : torch.Tensor
+            Shape (B * T,) long. Batch-wide subtree of each flat token, -1 for
+            roots and padding.
+        n_subtrees : int
+            Number of subtrees N in the batch.
         """
-        counts = torch.bincount(subtree_of[1:], minlength=n_subtrees)
-        m = int(counts.max())
-        order = torch.argsort(subtree_of[1:], stable=True) + 1
+        order = (token_subtree >= 0).nonzero(as_tuple=True)[0]
+        order = order[torch.argsort(token_subtree[order], stable=True)]
+        subtree = token_subtree[order]
+        counts = torch.bincount(subtree, minlength=n_subtrees)
         starts = torch.cumsum(counts, 0) - counts
-        slot = torch.arange(len(order), device=subtree_of.device)
-        slot = slot - starts[subtree_of[order]]
-        members = subtree_of.new_zeros(n_subtrees, m)
-        padding = torch.ones(
-            n_subtrees, m, dtype=torch.bool, device=subtree_of.device
-        )
-        members[subtree_of[order], slot] = order
-        padding[subtree_of[order], slot] = False
+        slot = torch.arange(len(order), device=order.device) - starts[subtree]
+        members = order.new_zeros(n_subtrees, int(counts.max()))
+        padding = torch.ones_like(members, dtype=torch.bool)
+        members[subtree, slot] = order
+        padding[subtree, slot] = False
         return members, padding
