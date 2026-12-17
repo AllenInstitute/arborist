@@ -10,7 +10,6 @@ Code for visualizing 3D space curves and their embeddings.
 
 from colorsys import hsv_to_rgb
 from matplotlib.colors import LogNorm
-from sklearn.decomposition import PCA
 
 import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
@@ -287,60 +286,31 @@ def plot_latents_by_pca(curves, latents, output_path=None):
         len_output_path = None
 
     # PCA of latents
-    pca = PCA(n_components=2)
-    latents_2d = pca.fit_transform(latents)
+    latents_2d, var_ratio = geometry.pca_svd(latents, n_components=2)
     lengths = np.array([geometry.path_length(c) for c in curves])
 
     # Visualize results
-    _plot_latents_by_direction(curves, latents_2d, pca, dir_output_path)
-    _plot_latents_by_length(lengths, latents_2d, pca, len_output_path)
+    _plot_latents_by_direction(curves, latents_2d, var_ratio, dir_output_path)
+    _plot_latents_by_length(lengths, latents_2d, var_ratio, len_output_path)
 
 
-def _plot_latents_by_direction(curves, latents_2d, pca, output_path=None):
-    """
-    Plots 2D latent colored by the principal direction of each curve.
-
-    Parameters
-    ----------
-    curves : List[numpy.ndarray]
-        Curves such that each is an array with shape (N, 3).
-    latents_2d : numpy.ndarray
-        Latent representations with shape (N, 2).
-    pca : sklearn.decomposition.PCA
-        Fitted PCA object used to generate "latents_2d".
-    output_path : str, optional
-        If provided, the figure is saved to this location. Otherwise, it is
-        displayed. Default is None.
-    """
-    # Compute directions and colors for each curve
+def _plot_latents_by_direction(
+    curves, latents_2d, var_ratio, output_path=None
+):
+    """Plots 2D latents colored by the principal direction of each curve."""
     directions = [geometry.curve_principal_direction(c) for c in curves]
     colors = np.array([direction_to_color(d) for d in directions])
 
-    # Plot
     plt.figure(figsize=(8, 6))
     plt.scatter(latents_2d[:, 0], latents_2d[:, 1], c=colors, s=10, alpha=0.8)
-    plt.xlabel(f"PC1 ({pca.explained_variance_ratio_[0]*100:.1f}%)")
-    plt.ylabel(f"PC2 ({pca.explained_variance_ratio_[1]*100:.1f}%)")
+    plt.xlabel(f"PC1 ({var_ratio[0] * 100:.1f}%)")
+    plt.ylabel(f"PC2 ({var_ratio[1] * 100:.1f}%)")
     plt.title("Curve Embeddings Colored by Principal Direction")
     visualize_result(output_path=output_path)
 
 
-def _plot_latents_by_length(lengths, latents_2d, pca, output_path=None):
-    """
-    Plots 2D latents colored by the length of each curve.
-
-    Parameters
-    ----------
-    curves : List[numpy.ndarray]
-        Curves such that each is an array with shape (N, 3).
-    latents_2d : numpy.ndarray
-        Latent representations with shape (N, 2).
-    pca : sklearn.decomposition.PCA
-        Fitted PCA object used to generate "latents_2d".
-    output_path : str, optional
-        If provided, the figure is saved to this location. Otherwise, it is
-        displayed. Default is None.
-    """
+def _plot_latents_by_length(lengths, latents_2d, var_ratio, output_path=None):
+    """Plots 2D latents colored by the length of each curve."""
     plt.figure(figsize=(8, 6))
     sc = plt.scatter(
         latents_2d[:, 0],
@@ -352,8 +322,8 @@ def _plot_latents_by_length(lengths, latents_2d, pca, output_path=None):
         norm=LogNorm(vmin=lengths.min(), vmax=lengths.max()),
     )
     plt.colorbar(sc, label="Path Length (μm)")
-    plt.xlabel(f"PC1 ({pca.explained_variance_ratio_[0]*100:.1f}%)")
-    plt.ylabel(f"PC2 ({pca.explained_variance_ratio_[1]*100:.1f}%)")
+    plt.xlabel(f"PC1 ({var_ratio[0] * 100:.1f}%)")
+    plt.ylabel(f"PC2 ({var_ratio[1] * 100:.1f}%)")
     plt.title("Curve Embeddings Colored by Path Length")
     visualize_result(output_path=output_path)
 

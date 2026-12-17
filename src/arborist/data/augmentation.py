@@ -15,24 +15,34 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
-def _sample_rotation_matrix(max_angle=np.pi):
-    """Samples a 3x3 rotation matrix (Haar-uniform on SO(3) when >= pi)."""
-    if max_angle >= np.pi:
-        return Rotation.random().as_matrix()
-    axis = np.random.randn(3)
-    axis /= np.linalg.norm(axis)
-    angle = random.uniform(-max_angle, max_angle)
-    return Rotation.from_rotvec(axis * angle).as_matrix()
+def sample_orthogonal_matrix(
+    max_angle=np.pi, axes=(0, 1, 2), p_rot=0.5, p_mirror=0.5
+):
+    """Samples a 3x3 orthogonal matrix from random SO(3) rotation and flips."""
+    mat = np.eye(3, dtype=np.float32)
+    if random.random() <= p_rot:
+        if max_angle >= np.pi:
+            mat = Rotation.random().as_matrix().astype(np.float32)
+        else:
+            axis = np.random.randn(3)
+            axis /= np.linalg.norm(axis)
+            angle = random.uniform(-max_angle, max_angle)
+            mat = Rotation.from_rotvec(axis * angle).as_matrix().astype(
+                np.float32
+            )
+    for axis in axes:
+        if random.random() <= p_mirror:
+            mat[axis] = -mat[axis]
+    return mat
 
 
 class TreeSampleTransforms:
     """
-    Applies random 3D rotation, mirroring, and Gaussian jitter directly to a
-    precomputed TreeSample.
+    Applies random 3D rotation, mirroring, and consistent coordinate jitter
+    directly to a precomputed TreeSample.
 
     Topology and tree distances (prox/distal hops and cable, lca, parents) are
-    invariant to rigid transforms and are shared without copying; only curve
-    finite differences and root-frame endpoints are rotated/mirrored.
+    invariant to rigid transforms and are shared without copying.
     """
 
     def __init__(self, max_angle=np.pi, sigma=0.5, p=0.5):
@@ -43,14 +53,9 @@ class TreeSampleTransforms:
 
     def __call__(self, tree_sample):
         """Returns an augmented TreeSample sharing immutable topology."""
-        mat = np.eye(3, dtype=np.float32)
-        if random.random() <= self.p:
-            mat = _sample_rotation_matrix(self.max_angle).astype(np.float32)
-        for axis in (0, 1, 2):
-            if random.random() <= self.p:
-                mat[axis] = -mat[axis]
-
-        mt = mat.T
+        mt = sample_orthogonal_matrix(
+            self.max_angle, p_rot=self.p, p_mirror=self.p
+        ).T
         add_jitter = self.sigma > 0 and random.random() <= self.p
         endpoints = tree_sample.positions.endpoints @ mt
 
@@ -92,19 +97,22 @@ class TreeSampleTransforms:
 class GraphTransforms:
     """Applies shared rotation, mirroring, and jitter to (N, 3) coords."""
 
-    def __init__(self):
+    def __init__(self, max_angle=np.pi, sigma=0.5, p=0.5):
         """Instantiates a GraphTransforms pipeline."""
-        self.transforms = [
-            RandomRotation3D(),
-            RandomMirror3D(),
-            RandomJitter3D(),
-        ]
+        self.max_angle = max_angle
+        self.sigma = sigma
+        self.p = p
 
     def __call__(self, xyz):
         """Returns augmented (N, 3) coordinates."""
-        for transform in self.transforms:
-            xyz = transform(xyz)
-        return xyz
+        mt = sample_orthogonal_matrix(
+            self.max_angle, p_rot=self.p, p_mirror=self.p
+        ).T
+        centroid = xyz.mean(axis=0)
+        out = (xyz - centroid) @ mt + centroid
+        if self.sigma > 0 and random.random() <= self.p:
+            out = out + np.random.normal(0.0, self.sigma, size=out.shape)
+        return out
 
 
 class CurveTransforms(GraphTransforms):
@@ -115,53 +123,3 @@ class CurveTransforms(GraphTransforms):
         if random.random() > 0.5:
             curve = np.flip(curve, axis=0)
         return super().__call__(curve)
-
-
-class RandomJitter3D:
-    """Randomly adds Gaussian noise to each point in a 3D curve."""
-
-    def __init__(self, sigma=0.5, p=0.5):
-        """Instantiates a RandomJitter3D transform."""
-        self.sigma = sigma
-        self.p = p
-
-    def __call__(self, curve):
-        """Returns jittered (N, 3) coordinates."""
-        if random.random() > self.p:
-            return curve
-        return curve + np.random.normal(0, self.sigma, size=curve.shape)
-
-
-class RandomRotation3D:
-    """Randomly rotates a 3D curve about its centroid."""
-
-    def __init__(self, max_angle=np.pi, p=0.5):
-        """Instantiates a RandomRotation3D transform."""
-        self.max_angle = max_angle
-        self.p = p
-
-    def __call__(self, curve):
-        """Returns rotated (N, 3) coordinates."""
-        if random.random() > self.p:
-            return curve
-        rot = _sample_rotation_matrix(self.max_angle)
-        centroid = curve.mean(axis=0)
-        return (curve - centroid) @ rot.T + centroid
-
-
-class RandomMirror3D:
-    """Randomly mirrors a 3D curve along axes about its centroid."""
-
-    def __init__(self, axes=(0, 1, 2), p=0.5):
-        """Instantiates a RandomMirror3D transform."""
-        self.axes = axes
-        self.p = p
-
-    def __call__(self, curve):
-        """Returns mirrored (N, 3) coordinates."""
-        curve = curve.copy()
-        centroid = curve.mean(axis=0)
-        for axis in self.axes:
-            if random.random() <= self.p:
-                curve[:, axis] = 2 * centroid[axis] - curve[:, axis]
-        return curve
