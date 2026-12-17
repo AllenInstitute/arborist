@@ -30,9 +30,10 @@ class TreeSampleTransforms:
     Applies random 3D rotation, mirroring, and Gaussian jitter directly to a
     precomputed TreeSample.
 
-    Topology and tree distances (hops, cable, rel_hops, rel_cable, parents) are
-    invariant to rigid transforms and are shared without copying; only the curve
-    finite differences and root-frame endpoints are rotated/mirrored.
+    Topology and tree distances (hops, cable, distal_hops, distal_cable, lca,
+    parents) are invariant to rigid transforms and are shared without copying;
+    only the curve finite differences and root-frame endpoints are
+    rotated/mirrored.
     """
 
     def __init__(self, max_angle=np.pi, sigma=0.5, p=0.5):

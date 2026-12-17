@@ -38,14 +38,16 @@ class LowestCommonAncestorsTest(unittest.TestCase):
             for p, d in edges:
                 anc[d] |= anc[p]
                 depths[d] = depths[p] + 1
+            topo_idx = np.asarray(edges, dtype=np.int64)
             np.testing.assert_array_equal(
-                _lowest_common_ancestors(anc, depths), reference_lca(anc, depths)
+                _lowest_common_ancestors(topo_idx, n + 1),
+                reference_lca(anc, depths),
             )
 
     def test_diagonal_is_self(self):
         """A node is its own lowest common ancestor."""
-        anc = np.array([[1, 0, 0], [1, 1, 0], [1, 1, 1]], dtype=bool)
-        lca = _lowest_common_ancestors(anc, np.array([0, 1, 2]))
+        topo_idx = np.array([[0, 1], [1, 2]], dtype=np.int64)
+        lca = _lowest_common_ancestors(topo_idx, 3)
         np.testing.assert_array_equal(np.diag(lca), [0, 1, 2])
 
 
@@ -71,6 +73,7 @@ class BuildTreeSampleTest(unittest.TestCase):
     def test_relative_arrays(self):
         """Parent-child pairs are (1, 0) hops apart and one curve length."""
         s = self.sample
+        self.assertEqual(s.lca.dtype, np.int16)
         for i in range(1, len(s.parents)):
             p = s.parents[i]
             np.testing.assert_array_equal(s.rel_hops[i, p], [1, 0])
@@ -78,6 +81,19 @@ class BuildTreeSampleTest(unittest.TestCase):
             length = np.linalg.norm(self.curves[i - 1], axis=1).sum()
             self.assertAlmostEqual(s.rel_cable[i, p, 0], length, places=4)
             self.assertAlmostEqual(s.rel_cable[i, p, 1], 0.0)
+
+    def test_nonsequential_node_ids(self):
+        """Compact LCA maps non-sequential topological node IDs to tokens."""
+        curves = [
+            np.array([[0, 0, 0], [3, 0, 0]], dtype=np.float32),
+            np.array([[0, 0, 0], [0, 4, 0]], dtype=np.float32),
+            np.array([[0, 0, 0], [0, 0, 5]], dtype=np.float32),
+        ]
+        s = build_tree_sample(curves, [(0, 2), (2, 1), (0, 3)])
+        self.assertEqual(s.parents.tolist(), [-1, 0, 1, 0])
+        np.testing.assert_array_equal(s.rel_hops[2, 1], [1, 0])
+        np.testing.assert_array_equal(s.rel_hops[2, 3], [2, 1])
+        np.testing.assert_allclose(s.rel_cable[2, 3], [7.0, 5.0], atol=1e-5)
 
     def test_rejects_child_first_order(self):
         """Edges listed before their parent raise."""

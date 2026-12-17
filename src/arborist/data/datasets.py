@@ -184,16 +184,21 @@ class TreeSample:
     cable : numpy.ndarray
         Shape (T,) float32. Cable length (microns) along the path from the
         root to each token's proximal endpoint.
-    rel_hops : numpy.ndarray
-        Shape (T, T, 2) float32. For tokens (i, j), anchored at their distal
-        endpoints: curves from i up to the lowest common ancestor, then down
-        to j. rel_hops[j, i] is rel_hops[i, j] reversed.
-    rel_cable : numpy.ndarray
-        Shape (T, T, 2) float32. Cable length (microns) along the same
-        upstream and downstream path segments.
+    distal_hops : numpy.ndarray
+        Shape (T,) float32. Number of curves from the root to each token's
+        distal endpoint (0 for the root).
+    distal_cable : numpy.ndarray
+        Shape (T,) float32. Cable length (microns) from the root to each
+        token's distal endpoint (0 for the root).
+    lca : numpy.ndarray
+        Shape (T, T) int16 (or int32 when T > 32767). Token index of the
+        lowest common ancestor of each pair of tokens' distal endpoints.
+        Pairwise ``rel_hops`` and ``rel_cable`` are derived lazily from
+        ``(distal_hops, distal_cable, lca)``.
     target : any, optional
         Supervised label for this tree sample (scalar, array, or dict).
-        Stored alongside the tree sample so DataLoader batches can be self-contained.
+        Stored alongside the tree sample so DataLoader batches can be
+        self-contained.
     parents : numpy.ndarray, optional
         Shape (T,) int64. Token index of each token's parent curve (0 for
         curves adjacent to the root, -1 for the root itself). Lets models
@@ -205,13 +210,32 @@ class TreeSample:
     endpoints: np.ndarray
     hops: np.ndarray
     cable: np.ndarray
-    rel_hops: np.ndarray
-    rel_cable: np.ndarray
+    distal_hops: np.ndarray
+    distal_cable: np.ndarray
+    lca: np.ndarray
     target: object = None
     parents: np.ndarray = None
 
+    @property
+    def rel_hops(self):
+        """(T, T, 2) float32 (upstream, downstream) hops between tokens."""
+        return _pairwise_tree_dist(self.distal_hops, self.lca)
+
+    @property
+    def rel_cable(self):
+        """(T, T, 2) float32 (upstream, downstream) cable between tokens."""
+        return _pairwise_tree_dist(self.distal_cable, self.lca)
+
     def __repr__(self):
         return f"TreeSample(n_curves={len(self.curves)})"
+
+
+def _pairwise_tree_dist(distal, lca):
+    """Derives (T, T, 2) (upstream, downstream) distances from 1D values."""
+    anc = distal[lca]
+    return np.stack(
+        [distal[:, None] - anc, distal[None, :] - anc], axis=-1
+    ).astype(np.float32)
 
 
 def build_tree_sample(curves, topo_edge_index, target=None):
@@ -269,18 +293,16 @@ def build_tree_sample(curves, topo_edge_index, target=None):
     distal = np.concatenate([[0], topo_idx[:, 1]])
     endpoints = np.stack([pos[proximal], pos[distal]], axis=1)
 
-    # Lowest common ancestor of each token pair in O(n^2) time and memory
-    lca = _lowest_common_ancestors(topo_idx, n_topo)[distal][:, distal]  # (T, T)
-    up, down = hops[distal][:, None] - hops[lca], hops[distal][None, :] - hops[lca]
-    rel_hops = np.stack([up, down], axis=-1)
-    up, down = cable[distal][:, None] - cable[lca], cable[distal][None, :] - cable[lca]
-    rel_cable = np.stack([up, down], axis=-1)
-
     # Each curve's parent is the token whose distal node is its proximal node
     token_of_distal = np.zeros(n_topo, dtype=np.int64)
     token_of_distal[distal] = np.arange(n + 1)
     parents = token_of_distal[proximal]
     parents[0] = -1
+
+    # Compact lowest common ancestor matrix in token indices (int16 <= 32767)
+    lca = _lowest_common_ancestors(topo_idx, n_topo)
+    if len(distal) != n_topo or not np.array_equal(distal, np.arange(n_topo)):
+        lca = token_of_distal[lca[np.ix_(distal, distal)]].astype(lca.dtype)
 
     return TreeSample(
         curves=curves,
@@ -288,8 +310,9 @@ def build_tree_sample(curves, topo_edge_index, target=None):
         endpoints=endpoints.astype(np.float32),
         hops=hops[proximal],
         cable=cable[proximal],
-        rel_hops=rel_hops.astype(np.float32),
-        rel_cable=rel_cable.astype(np.float32),
+        distal_hops=hops[distal],
+        distal_cable=cable[distal],
+        lca=lca,
         target=target,
         parents=parents,
     )
@@ -304,7 +327,8 @@ def _lowest_common_ancestors(topo_idx, n_topo):
     parent ``p``, ``d`` is a leaf with respect to all previously seen nodes
     ``s``, so ``lca[d, s] = lca[p, s]`` and ``lca[d, d] = d``.
     """
-    lca = np.zeros((n_topo, n_topo), dtype=np.int64)
+    dtype = np.int16 if n_topo <= np.iinfo(np.int16).max else np.int32
+    lca = np.zeros((n_topo, n_topo), dtype=dtype)
     seen = np.empty(n_topo, dtype=np.int64)
     seen[0] = 0
     for k, (p, d) in enumerate(topo_idx):
@@ -448,17 +472,21 @@ class CurveSampler(Sampler):
         return self.examples_per_epoch
 
 
-def collate_curves(curves, min_len=1, device=None):
+def collate_curves(curves, min_len=1, pad_multiple=1, device=None):
     """
-    Pads a list of curves to the longest in the batch and generates an
-    attention mask.
+    Pads a list of curves to the longest in the batch (optionally rounded up
+    to a multiple of ``pad_multiple``) and generates an attention mask.
 
     Parameters
     ----------
     curves : List[numpy.ndarray]
         Each of shape (N_i, 3), where N_i can vary.
     min_len : int, optional
-        Minimum padded length, e.g. CurveEncoder's nodes_per_token. Default is 1.
+        Minimum padded length, e.g. CurveEncoder's nodes_per_token. Default
+        is 1.
+    pad_multiple : int, optional
+        Round padded length up to a multiple of this value so downstream
+        tokenizers skip re-padding. Default is 1.
     device : torch.device, optional
         Device for the returned tensors. Default is None (CPU).
 
@@ -471,6 +499,10 @@ def collate_curves(curves, min_len=1, device=None):
     """
     lengths = [len(c) for c in curves]
     n_max = max(max(lengths), min_len)
+    if pad_multiple > 1:
+        rem = n_max % pad_multiple
+        if rem:
+            n_max += pad_multiple - rem
     B = len(curves)
 
     # Pad curves if applicable
