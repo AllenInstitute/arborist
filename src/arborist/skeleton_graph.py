@@ -122,14 +122,16 @@ class SkeletonGraph(rx.PyGraph):
     def _empty_like(self):
         """Creates a lightweight empty graph of the same class."""
         subgraph = self.__class__.__new__(self.__class__)
-        subgraph.anisotropy = self.anisotropy
-        subgraph.component_id_to_swc_id = {}
-        subgraph._kdtree = None
-        subgraph.node_feats = {}
-        subgraph.node_spacing = self.node_spacing
-        subgraph.verbose = self.verbose
-        subgraph._graph_loader = None
-        subgraph._loader_kwargs = dict(self._loader_kwargs)
+        subgraph.__dict__.update(
+            anisotropy=self.anisotropy,
+            component_id_to_swc_id={},
+            _kdtree=None,
+            node_feats={},
+            node_spacing=self.node_spacing,
+            verbose=self.verbose,
+            _graph_loader=None,
+            _loader_kwargs=dict(self._loader_kwargs),
+        )
         return subgraph
 
     # --- Load ---
@@ -496,19 +498,6 @@ class SkeletonGraph(rx.PyGraph):
         Returns all branching nodes.
         """
         return [i for i in self.node_indices() if self.degree(i) > 2]
-
-    def node_cable_lengths(self):
-        """
-        Returns a dict mapping each node ID to the cable length of its
-        connected component, computed once per component rather than per leaf.
-        """
-        result = {}
-        for component in rx.connected_components(self):
-            root = next(iter(component))
-            length = self.cable_length(root=root)
-            for node in component:
-                result[node] = length
-        return result
 
     def cable_length(self, max_depth=np.inf, root=None):
         """

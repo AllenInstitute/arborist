@@ -11,6 +11,8 @@ subtrees and the root.
 
 """
 
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -19,49 +21,18 @@ import torch.nn.functional as F
 from arborist.models.positional_encoding import GlobalPE, RelativePE
 
 
-def _up_down(vals, anc):
-    """Stacks (upstream, downstream) distances from per-token and LCA."""
-    return torch.stack(
-        [vals.unsqueeze(-1) - anc, vals.unsqueeze(-2) - anc], dim=-1
+def _pairwise_rel(row, anc):
+    """Derives (rel_hops, rel_cable), each (..., n, n, 2), from distal vals."""
+    up = row.unsqueeze(-2) - anc
+    down = row.unsqueeze(-3) - anc
+    return (
+        torch.stack([up[..., 0], down[..., 0]], dim=-1),
+        torch.stack([up[..., 1], down[..., 1]], dim=-1),
     )
 
 
-def _rel_from_lca(distal_hops, distal_cable, lca):
-    """Derives (B, T, T, 2) (upstream, downstream) hops and cable on device."""
-    idx = lca.long().flatten(1)
-    h_anc = distal_hops.gather(1, idx).view_as(lca)
-    c_anc = distal_cable.gather(1, idx).view_as(lca)
-    return _up_down(distal_hops, h_anc), _up_down(distal_cable, c_anc)
-
-
-def _subtree_rel_from_lca(
-    distal_hops, distal_cable, tree_of, local, local_lca
-):
-    """Derives (N, m+1, m+1, 2) within-subtree (up, down) distances."""
-    b_row = tree_of[:, None]
-    b_mat = tree_of[:, None, None]
-    lca_idx = local_lca.long()
-    h_row = distal_hops[b_row, local]
-    c_row = distal_cable[b_row, local]
-    h_anc = distal_hops[b_mat, lca_idx]
-    c_anc = distal_cable[b_mat, lca_idx]
-    return _up_down(h_row, h_anc), _up_down(c_row, c_anc)
-
-
-def _star_rel_distances(vals):
-    """Pairwise (up, down) distances when every distinct pair shares LCA=0."""
-    k = vals.shape[-1]
-    off_diag = ~torch.eye(k, dtype=torch.bool, device=vals.device)
-    up = vals.unsqueeze(-1).expand(-1, k, k)
-    down = vals.unsqueeze(-2).expand(-1, k, k)
-    return torch.stack([up, down], dim=-1) * off_diag[None, :, :, None]
-
-
 class GraphTransformer(nn.Module):
-    """
-    Stack of transformer layers over curve embeddings with global and
-    relative positional encodings.
-    """
+    """Transformer over curve embeddings with global and relative tree PEs."""
 
     def __init__(
         self,
@@ -83,45 +54,22 @@ class GraphTransformer(nn.Module):
         ])
         self.norm = nn.LayerNorm(latent_dim)
 
-    def forward(
-        self,
-        x,
-        endpoints,
-        hops,
-        cable,
-        distal_hops,
-        distal_cable,
-        lca,
-        padding,
-        return_curves=True,
-    ):
-        """
-        Parameters
-        ----------
-        x : torch.Tensor
-            Shape (B, T, latent_dim). Root token first, then one per curve,
-            zero-padded to the largest tree.
-        endpoints, hops, cable : torch.Tensor
-            Per-token inputs to GlobalPE; see its forward.
-        distal_hops, distal_cable : torch.Tensor
-            Shape (B, T) float. Root-to-distal hops and cable per token.
-        lca : torch.Tensor
-            Shape (B, T, T) int. Token index of each pair's lowest common
-            ancestor.
-        padding : torch.Tensor
-            Shape (B, T) bool, True at padded tokens.
-        return_curves : bool, optional
-            When False, returns only the normalized root token (B, latent_dim).
-
-        Returns
-        -------
-        torch.Tensor
-            Shape (B, T, latent_dim) if ``return_curves`` else (B, latent_dim).
-        """
-        x = x + self.global_pe(endpoints, hops, cable)
-        rel_hops, rel_cable = _rel_from_lca(distal_hops, distal_cable, lca)
-        attn_bias = self.relative_pe(endpoints[..., 1, :], rel_hops, rel_cable)
-        attn_bias = mask_keys(attn_bias, padding)
+    def forward(self, x, positions, padding, return_curves=True):
+        """Attends over all tokens; returns (B, T, d) or root (B, d)."""
+        x = x + self.global_pe(
+            positions.endpoints, positions.prox_hops, positions.prox_cable
+        )
+        distal = torch.stack(
+            [positions.distal_hops, positions.distal_cable], dim=-1
+        )
+        b = torch.arange(x.shape[0], device=x.device)[:, None, None]
+        rel_hops, rel_cable = _pairwise_rel(
+            distal, distal[b, positions.lca.long()]
+        )
+        attn_bias = mask_keys(
+            self.relative_pe(positions.distal_xyz, rel_hops, rel_cable),
+            padding,
+        )
         for layer in self.layers:
             x = layer(x, attn_bias)
         return self.norm(x) if return_curves else self.norm(x[:, 0])
@@ -145,14 +93,7 @@ class MultiheadSelfAttention(nn.Module):
         self.out_proj = nn.Linear(latent_dim, latent_dim)
 
     def forward(self, x, attn_bias):
-        """
-        Parameters
-        ----------
-        x : torch.Tensor
-            Shape (B, n, latent_dim).
-        attn_bias : torch.Tensor
-            Shape (B, n_heads, n, n) float, added to attention logits.
-        """
+        """Applies self-attention with 4D additive bias (B, H, n, n)."""
         B, n, d = x.shape
         qkv = self.qkv(x).view(B, n, 3, self.n_heads, self.head_dim)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
@@ -167,7 +108,7 @@ class MultiheadSelfAttention(nn.Module):
 
 
 class GraphTransformerLayer(nn.Module):
-    """Pre-norm self-attention + FFN layer over (B, n, latent_dim) tokens."""
+    """Pre-norm self-attention + FFN block over (B, n, d) tokens."""
 
     def __init__(self, latent_dim, n_heads, d_ff, dropout=0.1):
         """Instantiates a GraphTransformerLayer."""
@@ -186,47 +127,18 @@ class GraphTransformerLayer(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x, attn_bias):
-        """
-        Parameters
-        ----------
-        x : torch.Tensor
-            Shape (B, n, latent_dim).
-        attn_bias : torch.Tensor
-            Shape (B, n_heads, n, n) float, added to the attention logits;
-            -inf masks a key.
-        """
-        h = self.attn(self.norm1(x), attn_bias)
-        x = x + self.dropout(h)
-        x = x + self.dropout(self.ff(self.norm2(x)))
-        return x
+        """Applies pre-norm attention and feed-forward residuals."""
+        x = x + self.dropout(self.attn(self.norm1(x), attn_bias))
+        return x + self.dropout(self.ff(self.norm2(x)))
 
 
 def mask_keys(attn_bias, padding):
-    """
-    Masks padded keys in a (B, H, n, n) attention bias with -inf. Token 0 of
-    each row set is never padded, so no query row is fully masked.
-    """
+    """Masks padded keys in a (B, H, n, n) attention bias with -inf."""
     return attn_bias.masked_fill(padding[:, None, None, :], float("-inf"))
 
 
 def partition_curves(parents):
-    """
-    Partitions the curves of a TreeSample into the subtrees under each
-    root-adjacent curve.
-
-    Parameters
-    ----------
-    parents : numpy.ndarray
-        Shape (T,) int. Parent token of each token (see TreeSample.parents);
-        parents precede their children.
-
-    Returns
-    -------
-    subtree_of : numpy.ndarray
-        Shape (T,) int. Subtree index of each token; -1 for the root.
-    roots : numpy.ndarray
-        Shape (S,) int. Token index of each subtree's root-adjacent curve.
-    """
+    """Partitions curve tokens into root subtrees, returning (sub, roots)."""
     T = len(parents)
     root = np.arange(T)
     for k in range(1, T):
@@ -238,89 +150,65 @@ def partition_curves(parents):
     return subtree_of, roots
 
 
-def pack_subtrees(tree_samples, T, device):
-    """
-    Packs every tree's root subtrees and within-subtree LCA tables into compact
-    padded tensors, avoiding O(B * T^2) allocation and transfer.
+@dataclass
+class SubtreeBatch:
+    """Packed root subtrees and local LCA tables (avoids O(B * T^2))."""
 
-    Returns
-    -------
-    dict
-        Keys ``roots`` (B, S), ``tree_of`` (N,), ``members`` (N, m),
-        ``member_pad`` (N, m), and ``local_lca`` (N, m + 1, m + 1).
-    """
-    B = len(tree_samples)
-    lca_dtype = np.int16 if T <= np.iinfo(np.int16).max else np.int32
-    tree_roots = []
-    subtrees = []
-    for b, ts in enumerate(tree_samples):
-        subtree_of, sub_roots = partition_curves(ts.parents)
-        tree_roots.append(sub_roots)
-        if len(sub_roots) == 0:
-            continue
-        order = np.argsort(subtree_of[1:], kind="stable")
-        counts = np.bincount(subtree_of[1:], minlength=len(sub_roots))
-        groups = np.split(order + 1, np.cumsum(counts)[:-1])
-        for r, mem in zip(sub_roots, groups):
-            row = np.concatenate(([r], mem))
-            subtrees.append((b, mem, ts.lca[np.ix_(row, row)]))
+    roots: torch.Tensor       # (B, S) long, -1 padded
+    tree_of: torch.Tensor     # (N,) long
+    members: torch.Tensor     # (N, m) long
+    member_pad: torch.Tensor  # (N, m) bool
+    local_lca: torch.Tensor   # (N, m + 1, m + 1) int16/int32
 
-    N = len(subtrees)
-    S = max((len(r) for r in tree_roots), default=0)
-    m = max((len(mem) for _, mem, _ in subtrees), default=0)
-    roots = np.full((B, S), -1, dtype=np.int64)
-    for b, sub_roots in enumerate(tree_roots):
-        roots[b, :len(sub_roots)] = sub_roots
+    @classmethod
+    def from_samples(cls, tree_samples, T, device):
+        """Packs every tree's root subtrees and local LCA tables on device."""
+        B = len(tree_samples)
+        lca_dtype = np.int16 if T <= np.iinfo(np.int16).max else np.int32
+        tree_roots, subtrees = [], []
+        for b, ts in enumerate(tree_samples):
+            subtree_of, sub_roots = partition_curves(ts.parents)
+            tree_roots.append(sub_roots)
+            if len(sub_roots) == 0:
+                continue
+            order = np.argsort(subtree_of[1:], kind="stable")
+            counts = np.bincount(subtree_of[1:], minlength=len(sub_roots))
+            groups = np.split(order + 1, np.cumsum(counts)[:-1])
+            for r, mem in zip(sub_roots, groups):
+                row = np.concatenate(([r], mem))
+                subtrees.append((b, mem, ts.positions.lca[np.ix_(row, row)]))
 
-    tree_of = np.empty(N, dtype=np.int64)
-    members = np.zeros((N, m), dtype=np.int64)
-    member_pad = np.ones((N, m), dtype=bool)
-    local_lca = np.zeros((N, m + 1, m + 1), dtype=lca_dtype)
-    for idx, (b, mem, lca_s) in enumerate(subtrees):
-        k = len(mem)
-        tree_of[idx] = b
-        members[idx, :k] = mem
-        member_pad[idx, :k] = False
-        local_lca[idx, :k + 1, :k + 1] = lca_s
+        N = len(subtrees)
+        S = max((len(r) for r in tree_roots), default=0)
+        m = max((len(mem) for _, mem, _ in subtrees), default=0)
+        roots = np.full((B, S), -1, dtype=np.int64)
+        for b, sub_roots in enumerate(tree_roots):
+            roots[b, :len(sub_roots)] = sub_roots
 
-    return {
-        "roots": torch.from_numpy(roots).to(device),
-        "tree_of": torch.from_numpy(tree_of).to(device),
-        "members": torch.from_numpy(members).to(device),
-        "member_pad": torch.from_numpy(member_pad).to(device),
-        "local_lca": torch.from_numpy(local_lca).to(device),
-    }
+        tree_of = np.empty(N, dtype=np.int64)
+        members = np.zeros((N, m), dtype=np.int64)
+        member_pad = np.ones((N, m), dtype=bool)
+        local_lca = np.zeros((N, m + 1, m + 1), dtype=lca_dtype)
+        for idx, (b, mem, lca_s) in enumerate(subtrees):
+            k = len(mem)
+            tree_of[idx] = b
+            members[idx, :k] = mem
+            member_pad[idx, :k] = False
+            local_lca[idx, :k + 1, :k + 1] = lca_s
+
+        return cls(
+            *(
+                torch.from_numpy(a).to(device)
+                for a in (roots, tree_of, members, member_pad, local_lca)
+            )
+        )
 
 
 class SubtreeGraphTransformer(GraphTransformer):
     """
-    GraphTransformer that attends within each subtree under its own class
-    token, then between the subtree tokens and the root, and optionally
-    broadcasts the result back to the curves.
-
-    Parameters
-    ----------
-    latent_dim : int
-        Token dimension.
-    d_ff : int, optional
-        Feed-forward width. Default is 128.
-    dropout : float, optional
-        Dropout probability. Default is 0.1.
-    geom_scale : float, optional
-        Reference length (microns) for the positional encodings. Default is
-        10.0.
-    n_heads : int, optional
-        Attention heads in every layer. Default is 4.
-    n_layers : int, optional
-        Stage-2 layers, attending between the root and the subtrees.
-        Default is 3.
-    n_local_layers : int, optional
-        Stage-1 layers, attending within each subtree. Only the last one's
-        class token is read out, so curves contextualize each other only
-        when there are at least two. Default is 1.
-    return_curves : bool, optional
-        When False, omits the curve-broadcast MLP so root-only encoders carry
-        no dead parameters or wasted broadcast compute. Default is True.
+    Two-stage GraphTransformer: attends within each root subtree under its own
+    class token, then between subtree summaries and the root, and optionally
+    broadcasts back to curve tokens.
     """
 
     def __init__(
@@ -356,89 +244,64 @@ class SubtreeGraphTransformer(GraphTransformer):
             else None
         )
 
-    def forward(
-        self,
-        x,
-        endpoints,
-        hops,
-        cable,
-        distal_hops,
-        distal_cable,
-        roots,
-        tree_of,
-        members,
-        member_pad,
-        local_lca,
-        return_curves=None,
-    ):
-        """
-        Parameters
-        ----------
-        x : torch.Tensor
-            Shape (B, T, latent_dim). Root token first, then one per curve,
-            zero-padded to the largest tree.
-        endpoints, hops, cable : torch.Tensor
-            Per-token inputs to GlobalPE; see its forward.
-        distal_hops, distal_cable : torch.Tensor
-            Shape (B, T) float. Root-to-distal hops and cable per token.
-        roots : torch.Tensor
-            Shape (B, S) long. Root-adjacent curve token of each subtree,
-            -1 padded to the tree with the most subtrees.
-        tree_of : torch.Tensor
-            Shape (N,) long. Batch index of each subtree.
-        members : torch.Tensor
-            Shape (N, m) long. Local token indices of each subtree's members.
-        member_pad : torch.Tensor
-            Shape (N, m) bool, True at padded member slots.
-        local_lca : torch.Tensor
-            Shape (N, m + 1, m + 1) int. Within-subtree LCA token indices.
-        return_curves : bool, optional
-            Overrides ``self.return_curves`` when provided.
-
-        Returns
-        -------
-        torch.Tensor
-            Shape (B, T, latent_dim) if ``return_curves`` else (B, latent_dim).
-        """
+    def forward(self, x, positions, subtrees, return_curves=None):
+        """Runs within-subtree, root-subtree, and optional broadcast stages."""
         want_curves = (
             self.return_curves if return_curves is None else return_curves
         )
         B, T, d = x.shape
-        pe = self.global_pe(endpoints, hops, cable)
+        pe = self.global_pe(
+            positions.endpoints, positions.prox_hops, positions.prox_cable
+        )
         x = x + pe
-        anchors_xyz = endpoints[..., 1, :]  # (B, T, 3)
+        anchors = positions.distal_xyz
+        distal = torch.stack(
+            [positions.distal_hops, positions.distal_cable], dim=-1
+        )
 
         # Stage 1: attend within each subtree using only within-subtree pairs
-        has_subtree = roots >= 0  # (B, S)
-        root_local = roots[has_subtree]  # (N,)
-        local = torch.cat([root_local[:, None], members], dim=1)
-        row_pad = torch.cat([member_pad[:, :1] & False, member_pad], dim=1)
-        h = x[tree_of[:, None], local]
-        h[:, 0] = self.subtree_cls + pe[tree_of, root_local]
-        local_hops, local_cable = _subtree_rel_from_lca(
-            distal_hops, distal_cable, tree_of, local, local_lca
+        has_subtree = subtrees.roots >= 0
+        root_local = subtrees.roots[has_subtree]
+        local = torch.cat([root_local[:, None], subtrees.members], dim=1)
+        row_pad = torch.cat(
+            [subtrees.member_pad[:, :1] & False, subtrees.member_pad], dim=1
         )
-        local_bias = self.relative_pe(
-            anchors_xyz[tree_of[:, None], local], local_hops, local_cable
+        h = x[subtrees.tree_of[:, None], local]
+        h[:, 0] = self.subtree_cls + pe[subtrees.tree_of, root_local]
+        local_hops, local_cable = _pairwise_rel(
+            distal[subtrees.tree_of[:, None], local],
+            distal[subtrees.tree_of[:, None, None], subtrees.local_lca.long()],
         )
-        local_bias = mask_keys(local_bias, row_pad)
+        local_bias = mask_keys(
+            self.relative_pe(
+                anchors[subtrees.tree_of[:, None], local],
+                local_hops,
+                local_cable,
+            ),
+            row_pad,
+        )
         for layer in self.local_layers:
             h = layer(h, local_bias)
-        subtrees = h[:, 0]  # (N, d)
 
         # Stage 2: attend between the root and its subtree summaries (LCA=0)
-        g = x.new_zeros(B, 1 + roots.shape[1], d)
+        g = x.new_zeros(B, 1 + subtrees.roots.shape[1], d)
         g[:, 0] = x[:, 0]
-        g[:, 1:][has_subtree] = subtrees
+        g[:, 1:][has_subtree] = h[:, 0]
         g_pad = torch.cat([has_subtree[:, :1] & False, ~has_subtree], dim=1)
-        sel = torch.cat([roots.new_zeros(B, 1), roots.clamp(min=0)], dim=1)
-        trees = torch.arange(B, device=x.device)
-        g_hops = _star_rel_distances(distal_hops[trees[:, None], sel])
-        g_cable = _star_rel_distances(distal_cable[trees[:, None], sel])
-        g_bias = self.relative_pe(
-            anchors_xyz[trees[:, None], sel], g_hops, g_cable
+        sel = torch.cat(
+            [subtrees.roots.new_zeros(B, 1), subtrees.roots.clamp(min=0)],
+            dim=1,
         )
-        g_bias = mask_keys(g_bias, g_pad)
+        trees = torch.arange(B, device=x.device)
+        g_distal = distal[trees[:, None], sel]
+        eye = torch.eye(sel.shape[1], dtype=g_distal.dtype, device=x.device)
+        g_hops, g_cable = _pairwise_rel(
+            g_distal, g_distal.unsqueeze(-2) * eye[:, :, None]
+        )
+        g_bias = mask_keys(
+            self.relative_pe(anchors[trees[:, None], sel], g_hops, g_cable),
+            g_pad,
+        )
         for layer in self.layers:
             g = layer(g, g_bias)
 
@@ -451,11 +314,11 @@ class SubtreeGraphTransformer(GraphTransformer):
                 "return_curves=True requires initializing "
                 "SubtreeGraphTransformer with return_curves=True"
             )
-        sub_idx, slot_idx = (~member_pad).nonzero(as_tuple=True)
+        sub_idx, slot_idx = (~subtrees.member_pad).nonzero(as_tuple=True)
         out = x.new_zeros(B, T, d)
         out[:, 0] = g[:, 0]
         context = g[:, 1:][has_subtree][sub_idx]
-        out[tree_of[sub_idx], members[sub_idx, slot_idx]] = (
+        out[subtrees.tree_of[sub_idx], subtrees.members[sub_idx, slot_idx]] = (
             h[:, 1:][sub_idx, slot_idx] + self.broadcast(context)
         )
         return self.norm(out)
