@@ -16,125 +16,9 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from arborist.models.positional_encoding import GlobalPE, RelativePE
-
-
-def _pairwise_rel(row, anc):
-    """Derives (rel_hops, rel_cable), each (..., n, n, 2), from distal vals."""
-    up = row.unsqueeze(-2) - anc
-    down = row.unsqueeze(-3) - anc
-    return (
-        torch.stack([up[..., 0], down[..., 0]], dim=-1),
-        torch.stack([up[..., 1], down[..., 1]], dim=-1),
-    )
-
-
-class GraphTransformer(nn.Module):
-    """Transformer over curve embeddings with global and relative tree PEs."""
-
-    def __init__(
-        self,
-        latent_dim,
-        d_ff=128,
-        dropout=0.1,
-        geom_scale=10.0,
-        n_heads=4,
-        n_layers=3,
-    ):
-        """Instantiates a GraphTransformer."""
-        super().__init__()
-        self.n_heads = n_heads
-        self.global_pe = GlobalPE(latent_dim, geom_scale=geom_scale)
-        self.relative_pe = RelativePE(n_heads, geom_scale=geom_scale)
-        self.layers = nn.ModuleList([
-            GraphTransformerLayer(latent_dim, n_heads, d_ff, dropout)
-            for _ in range(n_layers)
-        ])
-        self.norm = nn.LayerNorm(latent_dim)
-
-    def forward(self, x, positions, padding, return_curves=True):
-        """Attends over all tokens; returns (B, T, d) or root (B, d)."""
-        x = x + self.global_pe(
-            positions.endpoints, positions.prox_hops, positions.prox_cable
-        )
-        distal = torch.stack(
-            [positions.distal_hops, positions.distal_cable], dim=-1
-        )
-        b = torch.arange(x.shape[0], device=x.device)[:, None, None]
-        rel_hops, rel_cable = _pairwise_rel(
-            distal, distal[b, positions.lca.long()]
-        )
-        attn_bias = mask_keys(
-            self.relative_pe(positions.distal_xyz, rel_hops, rel_cable),
-            padding,
-        )
-        for layer in self.layers:
-            x = layer(x, attn_bias)
-        return self.norm(x) if return_curves else self.norm(x[:, 0])
-
-
-class MultiheadSelfAttention(nn.Module):
-    """Fused QKV multi-head self-attention with 4D additive bias via SDPA."""
-
-    def __init__(self, latent_dim, n_heads, dropout=0.1):
-        """Instantiates a MultiheadSelfAttention layer."""
-        super().__init__()
-        if latent_dim % n_heads != 0:
-            raise ValueError(
-                f"latent_dim ({latent_dim}) must be divisible by "
-                f"n_heads ({n_heads})"
-            )
-        self.n_heads = n_heads
-        self.head_dim = latent_dim // n_heads
-        self.dropout = dropout
-        self.qkv = nn.Linear(latent_dim, 3 * latent_dim)
-        self.out_proj = nn.Linear(latent_dim, latent_dim)
-
-    def forward(self, x, attn_bias):
-        """Applies self-attention with 4D additive bias (B, H, n, n)."""
-        B, n, d = x.shape
-        qkv = self.qkv(x).view(B, n, 3, self.n_heads, self.head_dim)
-        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-        h = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=attn_bias.to(q.dtype),
-            dropout_p=self.dropout if self.training else 0.0,
-        )
-        return self.out_proj(h.transpose(1, 2).reshape(B, n, d))
-
-
-class GraphTransformerLayer(nn.Module):
-    """Pre-norm self-attention + FFN block over (B, n, d) tokens."""
-
-    def __init__(self, latent_dim, n_heads, d_ff, dropout=0.1):
-        """Instantiates a GraphTransformerLayer."""
-        super().__init__()
-        self.attn = MultiheadSelfAttention(
-            latent_dim, n_heads, dropout=dropout
-        )
-        self.ff = nn.Sequential(
-            nn.Linear(latent_dim, d_ff),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(d_ff, latent_dim),
-        )
-        self.norm1 = nn.LayerNorm(latent_dim)
-        self.norm2 = nn.LayerNorm(latent_dim)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x, attn_bias):
-        """Applies pre-norm attention and feed-forward residuals."""
-        x = x + self.dropout(self.attn(self.norm1(x), attn_bias))
-        return x + self.dropout(self.ff(self.norm2(x)))
-
-
-def mask_keys(attn_bias, padding):
-    """Masks padded keys in a (B, H, n, n) attention bias with -inf."""
-    return attn_bias.masked_fill(padding[:, None, None, :], float("-inf"))
+from arborist.models.transformer import TransformerBlock, mask_keys
 
 
 def partition_curves(parents):
@@ -204,6 +88,59 @@ class SubtreeBatch:
         )
 
 
+class GraphTransformer(nn.Module):
+    """Transformer over curve embeddings with global and relative tree PEs."""
+
+    def __init__(
+        self,
+        latent_dim,
+        d_ff=128,
+        dropout=0.1,
+        geom_scale=10.0,
+        n_heads=4,
+        n_layers=3,
+    ):
+        """Instantiates a GraphTransformer."""
+        super().__init__()
+        self.n_heads = n_heads
+        self.global_pe = GlobalPE(latent_dim, geom_scale=geom_scale)
+        self.relative_pe = RelativePE(n_heads, geom_scale=geom_scale)
+        self.layers = nn.ModuleList([
+            TransformerBlock(latent_dim, n_heads, d_ff, dropout)
+            for _ in range(n_layers)
+        ])
+        self.norm = nn.LayerNorm(latent_dim)
+
+    def _relative_bias(self, anchors, distal_row, distal_anc, padding):
+        """Computes key-masked (B, H, n, n) relative positional bias."""
+        up = distal_row.unsqueeze(-2) - distal_anc
+        down = distal_row.unsqueeze(-3) - distal_anc
+        rel_hops = torch.stack([up[..., 0], down[..., 0]], dim=-1)
+        rel_cable = torch.stack([up[..., 1], down[..., 1]], dim=-1)
+        return mask_keys(
+            self.relative_pe(anchors, rel_hops, rel_cable), padding
+        )
+
+    def forward(self, x, positions, padding, return_curves=True):
+        """Attends over all tokens; returns (B, T, d) or root (B, d)."""
+        x = x + self.global_pe(
+            positions.endpoints, positions.prox_hops, positions.prox_cable
+        )
+        distal = torch.stack(
+            [positions.distal_hops, positions.distal_cable], dim=-1
+        )
+        b = torch.arange(x.shape[0], device=x.device)[:, None, None]
+        attn_bias = self._relative_bias(
+            positions.distal_xyz,
+            distal,
+            distal[b, positions.lca.long()],
+            padding,
+        )
+        for layer in self.layers:
+            x = layer(x, attn_bias)
+        return self.norm(x) if return_curves else self.norm(x[:, 0])
+
+
 class SubtreeGraphTransformer(GraphTransformer):
     """
     Two-stage GraphTransformer: attends within each root subtree under its own
@@ -229,7 +166,7 @@ class SubtreeGraphTransformer(GraphTransformer):
         self.return_curves = return_curves
         self.subtree_cls = nn.Parameter(torch.randn(latent_dim) * 0.02)
         self.local_layers = nn.ModuleList([
-            GraphTransformerLayer(latent_dim, n_heads, d_ff, dropout)
+            TransformerBlock(latent_dim, n_heads, d_ff, dropout)
             for _ in range(n_local_layers)
         ])
         self.broadcast = (
@@ -268,16 +205,10 @@ class SubtreeGraphTransformer(GraphTransformer):
         )
         h = x[subtrees.tree_of[:, None], local]
         h[:, 0] = self.subtree_cls + pe[subtrees.tree_of, root_local]
-        local_hops, local_cable = _pairwise_rel(
+        local_bias = self._relative_bias(
+            anchors[subtrees.tree_of[:, None], local],
             distal[subtrees.tree_of[:, None], local],
             distal[subtrees.tree_of[:, None, None], subtrees.local_lca.long()],
-        )
-        local_bias = mask_keys(
-            self.relative_pe(
-                anchors[subtrees.tree_of[:, None], local],
-                local_hops,
-                local_cable,
-            ),
             row_pad,
         )
         for layer in self.local_layers:
@@ -295,11 +226,10 @@ class SubtreeGraphTransformer(GraphTransformer):
         trees = torch.arange(B, device=x.device)
         g_distal = distal[trees[:, None], sel]
         eye = torch.eye(sel.shape[1], dtype=g_distal.dtype, device=x.device)
-        g_hops, g_cable = _pairwise_rel(
-            g_distal, g_distal.unsqueeze(-2) * eye[:, :, None]
-        )
-        g_bias = mask_keys(
-            self.relative_pe(anchors[trees[:, None], sel], g_hops, g_cable),
+        g_bias = self._relative_bias(
+            anchors[trees[:, None], sel],
+            g_distal,
+            g_distal.unsqueeze(-2) * eye[:, :, None],
             g_pad,
         )
         for layer in self.layers:

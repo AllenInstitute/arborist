@@ -16,6 +16,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from arborist.models.transformer import CheckpointMixin, TransformerBlock
+
 # Decoder output size per step: 8 pts = 40um at a node spacing of 5um
 PTS_PER_STEP = 8
 
@@ -66,18 +68,10 @@ class CurveEncoder(nn.Module):
         self.segment_proj = nn.Linear(nodes_per_token * 3 + 1, d_token)
 
         # Architecture
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_token,
-            nhead=n_heads,
-            dim_feedforward=d_ff,
-            dropout=dropout,
-            activation="gelu",
-            norm_first=True,
-            batch_first=True,
-        )
-        self.transformer = nn.TransformerEncoder(
-            encoder_layer, num_layers=n_layers, enable_nested_tensor=False
-        )
+        self.layers = nn.ModuleList([
+            TransformerBlock(d_token, n_heads, d_ff, dropout)
+            for _ in range(n_layers)
+        ])
         self.to_latent = nn.Sequential(
             nn.LayerNorm(d_token),
             nn.Linear(d_token, latent_dim),
@@ -130,16 +124,18 @@ class CurveEncoder(nn.Module):
         cls_token = self.cls_token.expand(B, -1, -1)
         tokens = torch.cat([cls_token, seg_tokens], dim=1)
 
-        # Token-level mask — CLS is always unmasked
-        token_mask = None
+        # Token-level attention mask (True = attend); CLS is always unmasked
+        attn_mask = None
         if mask is not None:
-            seg_mask = mask[:, ::self.nodes_per_token][:, :n_segments]
-            token_mask = torch.cat([
-                torch.zeros(B, 1, dtype=torch.bool, device=mask.device),
-                seg_mask,
+            seg_valid = ~mask[:, ::self.nodes_per_token][:, :n_segments]
+            valid = torch.cat([
+                torch.ones(B, 1, dtype=torch.bool, device=mask.device),
+                seg_valid,
             ], dim=1)
+            attn_mask = valid[:, None, None, :]
 
-        tokens = self.transformer(tokens, src_key_padding_mask=token_mask)
+        for layer in self.layers:
+            tokens = layer(tokens, attn_mask=attn_mask)
 
         # Aggregate via CLS token only
         z = self.to_latent(tokens[:, 0, :])
@@ -245,7 +241,7 @@ class AutoregressiveLSTMDecoder(nn.Module):
         return out.reshape(B, n_steps * self.pts_per_step, 3)
 
 
-class CurveAutoencoder(nn.Module):
+class CurveAutoencoder(CheckpointMixin, nn.Module):
 
     def __init__(
         self,
@@ -308,19 +304,6 @@ class CurveAutoencoder(nn.Module):
         return recon, z
 
     def encode(self, diffs):
+        """Encodes curve finite differences into latent vectors."""
         z, _ = self.encoder(diffs)
         return z
-
-    # --- Helpers ---
-    def save(self, path):
-        torch.save(
-            {"config": self.config, "state_dict": self.state_dict()}, path
-        )
-
-    @classmethod
-    def load(cls, path, map_location=None):
-        """Reconstructs a saved CurveAutoencoder from ``path``."""
-        ckpt = torch.load(path, map_location=map_location, weights_only=True)
-        model = cls(**ckpt["config"])
-        model.load_state_dict(ckpt["state_dict"])
-        return model
