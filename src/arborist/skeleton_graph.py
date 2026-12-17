@@ -9,6 +9,7 @@ that represents a tree-structured graph with 3D spatial geometry.
 
 """
 
+from collections import deque
 from concurrent.futures import as_completed, ThreadPoolExecutor
 from scipy.spatial import KDTree
 from tqdm import tqdm
@@ -79,15 +80,59 @@ class SkeletonGraph(rx.PyGraph):
         super().__init__()
         self.anisotropy = np.array(anisotropy)
         self.component_id_to_swc_id = dict()
-        self.kdtree = None
+        self._kdtree = None
         self.node_feats = dict()
         self.node_spacing = node_spacing
         self.verbose = verbose
-        self.graph_loader = GraphLoader(
+        self._graph_loader = None
+        self._loader_kwargs = dict(
             anisotropy=tuple(anisotropy),
             node_spacing=node_spacing,
             verbose=verbose,
         )
+
+    @property
+    def kdtree(self):
+        """KD-Tree over ``node_xyz``, built lazily on first access."""
+        if (
+            self._kdtree is None
+            and hasattr(self, "node_xyz")
+            and len(self.node_xyz) > 0
+        ):
+            self._kdtree = KDTree(self.node_xyz)
+        return self._kdtree
+
+    @kdtree.setter
+    def kdtree(self, value):
+        """Sets the cached KD-Tree."""
+        self._kdtree = value
+
+    @property
+    def graph_loader(self):
+        """SWC graph loader, constructed lazily on first access."""
+        if self._graph_loader is None:
+            self._graph_loader = GraphLoader(**self._loader_kwargs)
+        return self._graph_loader
+
+    @graph_loader.setter
+    def graph_loader(self, value):
+        """Sets the SWC graph loader."""
+        self._graph_loader = value
+
+    def _empty_like(self):
+        """Creates a lightweight empty graph of the same class."""
+        subgraph = self.__class__.__new__(self.__class__)
+        subgraph.__dict__.update(
+            anisotropy=self.anisotropy,
+            component_id_to_swc_id={},
+            _kdtree=None,
+            node_feats={},
+            node_spacing=self.node_spacing,
+            verbose=self.verbose,
+            _graph_loader=None,
+            _loader_kwargs=dict(self._loader_kwargs),
+        )
+        return subgraph
 
     # --- Load ---
     def load(self, swc_pointer):
@@ -454,19 +499,6 @@ class SkeletonGraph(rx.PyGraph):
         """
         return [i for i in self.node_indices() if self.degree(i) > 2]
 
-    def node_cable_lengths(self):
-        """
-        Returns a dict mapping each node ID to the cable length of its
-        connected component, computed once per component rather than per leaf.
-        """
-        result = {}
-        for component in rx.connected_components(self):
-            root = next(iter(component))
-            length = self.cable_length(root=root)
-            for node in component:
-                result[node] = length
-        return result
-
     def cable_length(self, max_depth=np.inf, root=None):
         """
         Computes cable length of the graph or a connected component.
@@ -810,7 +842,7 @@ class SkeletonGraph(rx.PyGraph):
 
     def rooted_subgraph(self, root, radius):
         """
-        Gets a rooted subgraph within radius microns.
+        Gets a rooted subgraph within radius microns via BFS.
 
         Parameters
         ----------
@@ -823,17 +855,21 @@ class SkeletonGraph(rx.PyGraph):
         -------
         SkeletonGraph
         """
-        subgraph = self.__class__(anisotropy=self.anisotropy)
+        subgraph = self._empty_like()
         subgraph.add_node(None)  # root gets index 0
         idxs = [root]
         node_mapping = {root: 0}
-        queue = [(root, 0)]
+        queue = deque([(root, 0.0)])
         visited = {root}
+        node_xyz = self.node_xyz
         while queue:
-            i, dist_i = queue.pop()
+            i, dist_i = queue.popleft()
+            xyz_i = node_xyz[i]
             for j in self.neighbors(i):
-                dist_j = dist_i + self.dist(i, j)
-                if j not in visited and dist_j < radius:
+                if j in visited:
+                    continue
+                dist_j = dist_i + math.dist(xyz_i, node_xyz[j])
+                if dist_j < radius:
                     new_idx = subgraph.add_node(None)
                     node_mapping[j] = new_idx
                     subgraph.add_edge(node_mapping[i], new_idx, None)
@@ -842,7 +878,14 @@ class SkeletonGraph(rx.PyGraph):
                     idxs.append(j)
         idxs = np.array(idxs, dtype=int)
         subgraph.node_feats = {k: v[idxs] for k, v in self.node_feats.items()}
-        subgraph.node_xyz = self.node_xyz[idxs]
+        subgraph.node_xyz = node_xyz[idxs]
+        if hasattr(self, "node_component_id") and len(self.node_component_id):
+            subgraph.node_component_id = self.node_component_id[idxs]
+            cid = int(self.node_component_id[root])
+            if cid in self.component_id_to_swc_id:
+                subgraph.component_id_to_swc_id = {
+                    cid: self.component_id_to_swc_id[cid]
+                }
         return subgraph
 
     def num_connected_components(self):
@@ -855,7 +898,7 @@ class SkeletonGraph(rx.PyGraph):
         """
         Initializes KD-Tree from node xyz coordinates.
         """
-        self.kdtree = KDTree(self.node_xyz)
+        self._kdtree = KDTree(self.node_xyz)
 
     def swc_ids(self):
         """

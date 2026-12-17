@@ -9,7 +9,6 @@ container consumed by the Arborist model.
 
 """
 
-from copy import deepcopy
 from dataclasses import dataclass
 from torch.utils.data import Dataset, DataLoader, Sampler
 
@@ -19,6 +18,14 @@ import torch
 
 from arborist.utils.graph_utils import topological_decomposition
 from arborist.utils.util import write_json
+
+
+def _curve_diffs(xyz):
+    """Translates a curve to the origin and computes leading-zero diffs."""
+    out = xyz.copy()
+    out -= out[0]
+    out[-1:0:-1] -= out[-2::-1]
+    return out
 
 
 # --- Dataset Classes ---
@@ -52,15 +59,10 @@ class CurveDataset(Dataset):
 
     # --- Get Examples ---
     def __getitem__(self, i):
-        # Get path
-        curve = deepcopy(self.node_xyz[self.paths[i]])
+        curve = self.node_xyz[self.paths[i]].copy()
         if self.transform:
             curve = self.transform(curve)
-
-        # Normalize — backward pass avoids aliasing without a copy
-        curve -= curve[0]
-        curve[-1:0:-1] -= curve[-2::-1]
-        return curve
+        return _curve_diffs(curve)
 
     # --- Helpers ---
     def curve_lengths(self):
@@ -129,21 +131,13 @@ class GraphDataset(Dataset):
 
 
     def __getitem__(self, i):
-        # Extract tree sample components
-        root = self.root_nodes[i]
-        subgraph = self.graph.rooted_subgraph(root, self.max_depth)
+        subgraph = self.graph.rooted_subgraph(
+            self.root_nodes[i], self.max_depth
+        )
         if self.graph_transform:
             subgraph.node_xyz = self.graph_transform(subgraph.node_xyz)
         _, paths, topo_edge_index = topological_decomposition(subgraph)
-
-        # Translate and difference each curve
-        curves = []
-        for path in paths:
-            xyz = subgraph.node_xyz[path].copy()
-            xyz -= xyz[0]
-            xyz[-1:0:-1] -= xyz[-2::-1]
-            curves.append(xyz)
-
+        curves = [_curve_diffs(subgraph.node_xyz[p]) for p in paths]
         return build_tree_sample(curves, topo_edge_index)
 
     def __len__(self):
@@ -161,57 +155,111 @@ class GraphDataset(Dataset):
         write_json(path, self.config)
 
 
+@dataclass
+class TreePositions:
+    """
+    Root-frame geometry and topological placement of tree tokens (NumPy for a
+    single TreeSample, padded Torch tensors for a batch).
+
+    Every per-token array stores ``[proximal, distal]`` along its endpoint axis
+    (closer vs farther from the root; both zero for the root token at index 0).
+    """
+
+    endpoints: object   # (..., T, 2, 3) float32
+    hops: object        # (..., T, 2) float32 — [proximal, distal] hops
+    cable: object       # (..., T, 2) float32 — [proximal, distal] cable (um)
+    lca: object = None  # (..., T, T) int16/int32 — pairwise token LCA
+
+    @property
+    def prox_xyz(self):
+        """Proximal endpoint xyz of each token, shape (..., T, 3)."""
+        return self.endpoints[..., 0, :]
+
+    @property
+    def distal_xyz(self):
+        """Distal endpoint xyz of each token, shape (..., T, 3)."""
+        return self.endpoints[..., 1, :]
+
+    @property
+    def prox_hops(self):
+        """Root-to-proximal hop count (branch order), shape (..., T)."""
+        return self.hops[..., 0]
+
+    @property
+    def distal_hops(self):
+        """Root-to-distal hop count (0 for the root), shape (..., T)."""
+        return self.hops[..., 1]
+
+    @property
+    def prox_cable(self):
+        """Root-to-proximal cable length in microns, shape (..., T)."""
+        return self.cable[..., 0]
+
+    @property
+    def distal_cable(self):
+        """Root-to-distal cable length in microns, shape (..., T)."""
+        return self.cable[..., 1]
+
+    @property
+    def rel_hops(self):
+        """(T, T, 2) float32 (upstream, downstream) hops between tokens."""
+        return _pairwise_tree_dist(self.distal_hops, self.lca)
+
+    @property
+    def rel_cable(self):
+        """(T, T, 2) float32 (upstream, downstream) cable between tokens."""
+        return _pairwise_tree_dist(self.distal_cable, self.lca)
+
+    @classmethod
+    def collate(cls, tree_samples, T, device, include_lca=True):
+        """Zero-pads a batch of TreeSamples' positions to T tokens."""
+        B = len(tree_samples)
+        endpoints = np.zeros((B, T, 2, 3), dtype=np.float32)
+        hops = np.zeros((B, T, 2), dtype=np.float32)
+        cable = np.zeros((B, T, 2), dtype=np.float32)
+        lca = (
+            np.zeros(
+                (B, T, T),
+                dtype=np.int16 if T <= np.iinfo(np.int16).max else np.int32,
+            )
+            if include_lca
+            else None
+        )
+        for b, ts in enumerate(tree_samples):
+            pos, n = ts.positions, 1 + len(ts.curves)
+            endpoints[b, :n] = pos.endpoints
+            hops[b, :n] = pos.hops
+            cable[b, :n] = pos.cable
+            if lca is not None:
+                lca[b, :n, :n] = pos.lca
+        return cls(
+            endpoints=torch.from_numpy(endpoints).to(device),
+            hops=torch.from_numpy(hops).to(device),
+            cable=torch.from_numpy(cable).to(device),
+            lca=torch.from_numpy(lca).to(device) if lca is not None else None,
+        )
+
+
 @dataclass(repr=False)
 class TreeSample:
-    """
-    A rooted subgraph ready to pass through CurveEncoder then GraphTransformer.
-    Construct via ``build_tree_sample``.
-
-    Attributes
-    ----------
-    curves : List[numpy.ndarray]
-        One array per irreducible path, each of shape (N_i, 3). Values are
-        first-order finite differences with a leading zero row.
-    root_curve_indices : List[int]
-        Indices into ``curves`` of the curves adjacent to the root.
-    endpoints : numpy.ndarray
-        Shape (T, 2, 3) float32. Proximal and distal endpoint xyz of each
-        token in the subgraph frame with the root at the origin; proximal is
-        the endpoint closer to the root. Both are the origin for the root.
-    hops : numpy.ndarray
-        Shape (T,) float32. Number of curves on the path from the root to
-        each token's proximal endpoint (branch order).
-    cable : numpy.ndarray
-        Shape (T,) float32. Cable length (microns) along the path from the
-        root to each token's proximal endpoint.
-    rel_hops : numpy.ndarray
-        Shape (T, T, 2) float32. For tokens (i, j), anchored at their distal
-        endpoints: curves from i up to the lowest common ancestor, then down
-        to j. rel_hops[j, i] is rel_hops[i, j] reversed.
-    rel_cable : numpy.ndarray
-        Shape (T, T, 2) float32. Cable length (microns) along the same
-        upstream and downstream path segments.
-    target : any, optional
-        Supervised label for this tree sample (scalar, array, or dict).
-        Stored alongside the tree sample so DataLoader batches can be self-contained.
-    parents : numpy.ndarray, optional
-        Shape (T,) int64. Token index of each token's parent curve (0 for
-        curves adjacent to the root, -1 for the root itself). Lets models
-        regroup curves into subtrees without re-deriving the topology.
-    """
+    """Rooted subgraph ready for CurveEncoder + GraphTransformer."""
 
     curves: list
     root_curve_indices: list
-    endpoints: np.ndarray
-    hops: np.ndarray
-    cable: np.ndarray
-    rel_hops: np.ndarray
-    rel_cable: np.ndarray
+    positions: TreePositions
     target: object = None
     parents: np.ndarray = None
 
     def __repr__(self):
         return f"TreeSample(n_curves={len(self.curves)})"
+
+
+def _pairwise_tree_dist(distal, lca):
+    """Derives (T, T, 2) (upstream, downstream) distances from 1D values."""
+    anc = distal[lca]
+    return np.stack(
+        [distal[:, None] - anc, distal[None, :] - anc], axis=-1
+    ).astype(np.float32)
 
 
 def build_tree_sample(curves, topo_edge_index, target=None):
@@ -263,18 +311,12 @@ def build_tree_sample(curves, topo_edge_index, target=None):
         hops[d] = hops[p] + 1
         cable[d] = cable[p] + np.linalg.norm(steps, axis=1).sum()
 
-    # Tokens: the root, then each curve. Global arrays anchor at the proximal
-    # node; relative arrays anchor at the distal node, which is unique per curve.
+    # Tokens: the root, then each curve, stacking [proximal, distal] endpoints
     proximal = np.concatenate([[0], topo_idx[:, 0]])
     distal = np.concatenate([[0], topo_idx[:, 1]])
-    endpoints = np.stack([pos[proximal], pos[distal]], axis=1)
-
-    # Lowest common ancestor of each token pair in O(n^2) time and memory
-    lca = _lowest_common_ancestors(topo_idx, n_topo)[distal][:, distal]  # (T, T)
-    up, down = hops[distal][:, None] - hops[lca], hops[distal][None, :] - hops[lca]
-    rel_hops = np.stack([up, down], axis=-1)
-    up, down = cable[distal][:, None] - cable[lca], cable[distal][None, :] - cable[lca]
-    rel_cable = np.stack([up, down], axis=-1)
+    endpoints = np.stack([pos[proximal], pos[distal]], axis=1).astype(
+        np.float32
+    )
 
     # Each curve's parent is the token whose distal node is its proximal node
     token_of_distal = np.zeros(n_topo, dtype=np.int64)
@@ -282,14 +324,21 @@ def build_tree_sample(curves, topo_edge_index, target=None):
     parents = token_of_distal[proximal]
     parents[0] = -1
 
+    # Compact lowest common ancestor matrix in token indices (int16 <= 32767)
+    lca = _lowest_common_ancestors(topo_idx, n_topo)
+    if len(distal) != n_topo or not np.array_equal(distal, np.arange(n_topo)):
+        lca = token_of_distal[lca[np.ix_(distal, distal)]].astype(lca.dtype)
+
+    positions = TreePositions(
+        endpoints=endpoints,
+        hops=np.stack([hops[proximal], hops[distal]], axis=1),
+        cable=np.stack([cable[proximal], cable[distal]], axis=1),
+        lca=lca,
+    )
     return TreeSample(
         curves=curves,
         root_curve_indices=[k for k in range(n) if topo_idx[k, 0] == 0],
-        endpoints=endpoints.astype(np.float32),
-        hops=hops[proximal],
-        cable=cable[proximal],
-        rel_hops=rel_hops.astype(np.float32),
-        rel_cable=rel_cable.astype(np.float32),
+        positions=positions,
         target=target,
         parents=parents,
     )
@@ -304,7 +353,8 @@ def _lowest_common_ancestors(topo_idx, n_topo):
     parent ``p``, ``d`` is a leaf with respect to all previously seen nodes
     ``s``, so ``lca[d, s] = lca[p, s]`` and ``lca[d, d] = d``.
     """
-    lca = np.zeros((n_topo, n_topo), dtype=np.int64)
+    dtype = np.int16 if n_topo <= np.iinfo(np.int16).max else np.int32
+    lca = np.zeros((n_topo, n_topo), dtype=dtype)
     seen = np.empty(n_topo, dtype=np.int64)
     seen[0] = 0
     for k, (p, d) in enumerate(topo_idx):
@@ -448,17 +498,21 @@ class CurveSampler(Sampler):
         return self.examples_per_epoch
 
 
-def collate_curves(curves, min_len=1, device=None):
+def collate_curves(curves, min_len=1, pad_multiple=1, device=None):
     """
-    Pads a list of curves to the longest in the batch and generates an
-    attention mask.
+    Pads a list of curves to the longest in the batch (optionally rounded up
+    to a multiple of ``pad_multiple``) and generates an attention mask.
 
     Parameters
     ----------
     curves : List[numpy.ndarray]
         Each of shape (N_i, 3), where N_i can vary.
     min_len : int, optional
-        Minimum padded length, e.g. CurveEncoder's nodes_per_token. Default is 1.
+        Minimum padded length, e.g. CurveEncoder's nodes_per_token. Default
+        is 1.
+    pad_multiple : int, optional
+        Round padded length up to a multiple of this value so downstream
+        tokenizers skip re-padding. Default is 1.
     device : torch.device, optional
         Device for the returned tensors. Default is None (CPU).
 
@@ -471,6 +525,7 @@ def collate_curves(curves, min_len=1, device=None):
     """
     lengths = [len(c) for c in curves]
     n_max = max(max(lengths), min_len)
+    n_max += (-n_max) % pad_multiple
     B = len(curves)
 
     # Pad curves if applicable
