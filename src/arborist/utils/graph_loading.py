@@ -111,6 +111,8 @@ class GraphLoader:
         dict or None
         """
         leaf = find_leaf(graph)
+        if leaf is None:
+            return None
         irr_nodes = {leaf}
         irr_edges = dict()
 
@@ -146,7 +148,7 @@ class GraphLoader:
         if len(irr_nodes) == 2:
             t0, t1 = irr_nodes
             endpoint_dist = np.linalg.norm(xyz[t0] - xyz[t1])
-            if endpoint_dist / cable_length < 0.5:
+            if cable_length == 0 or endpoint_dist / cable_length < 0.5:
                 return None
 
         if cable_length >= self.min_cable_length:

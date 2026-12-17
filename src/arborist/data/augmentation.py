@@ -52,19 +52,37 @@ class TreeSampleTransforms:
 
         mt = mat.T
         add_jitter = self.sigma > 0 and random.random() <= self.p
+        endpoints = tree_sample.positions.endpoints @ mt
+
+        # Jitter coordinates consistently across junctions and endpoints
+        node_noise = None
+        if add_jitter and len(tree_sample.parents) > 1:
+            node_noise = np.zeros(
+                (len(tree_sample.parents), 3), dtype=np.float32
+            )
+            node_noise[1:] = np.random.normal(
+                0.0, self.sigma, size=(len(tree_sample.parents) - 1, 3)
+            ).astype(np.float32)
+            prox_idx = np.maximum(tree_sample.parents, 0)
+            endpoints = endpoints.copy()
+            endpoints[:, 0] += node_noise[prox_idx]
+            endpoints[:, 1] += node_noise
+
         curves = []
-        for c in tree_sample.curves:
+        for k, c in enumerate(tree_sample.curves):
             rot_c = np.asarray(c, dtype=np.float32) @ mt
-            if add_jitter and len(rot_c) > 1:
-                rot_c = rot_c.copy()
-                rot_c[1:] += np.random.normal(
-                    0.0, self.sigma, size=rot_c[1:].shape
+            if node_noise is not None and len(rot_c) > 1:
+                noise = np.random.normal(
+                    0.0, self.sigma, size=rot_c.shape
                 ).astype(np.float32)
+                noise[0] = node_noise[tree_sample.parents[k + 1]]
+                noise[-1] = node_noise[k + 1]
+                rot_c = rot_c.copy()
+                rot_c[1:] += np.diff(noise, axis=0)
             curves.append(rot_c)
 
         positions = dataclasses.replace(
-            tree_sample.positions,
-            endpoints=tree_sample.positions.endpoints @ mt,
+            tree_sample.positions, endpoints=endpoints
         )
         return dataclasses.replace(
             tree_sample, curves=curves, positions=positions

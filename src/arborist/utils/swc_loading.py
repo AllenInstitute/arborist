@@ -241,8 +241,7 @@ class Reader:
             Dictionaries whose keys and values are the attribute names and
             values from an SWC file.
         """
-        with ThreadPoolExecutor() as executor:
-            zf = ZipFile(zip_path, "r")
+        with ZipFile(zip_path, "r") as zf, ThreadPoolExecutor() as executor:
             threads = {
                 executor.submit(self._read_zipped_swc, zf, name)
                 for name in zf.namelist()
@@ -373,7 +372,7 @@ class Reader:
                     for name in names
                 }
                 return deque(
-                    t.result() for t in as_completed(threads) if t.result()
+                    res for t in as_completed(threads) if (res := t.result())
                 )
 
     def parse(self, content, filename):
@@ -399,7 +398,7 @@ class Reader:
             "pid": np.zeros(n, dtype=int),
             "radius": np.zeros(n, dtype=float),
             "type": np.zeros(n, dtype=np.int8),
-            "xyz": np.zeros((n, 3), dtype=np.int32),
+            "xyz": np.zeros((n, 3), dtype=np.float32),
             "soma_nodes": set(),
             "swc_name": swc_name,
         }
@@ -413,7 +412,7 @@ class Reader:
             swc_dict["xyz"][i] = self._read_coord(parts[2:5], offset)
             if compartment == 1:
                 swc_dict["soma_nodes"].add(parts[0])
-        if swc_dict["radius"][0] > 100:
+        if n and swc_dict["radius"][0] > 100:
             swc_dict["radius"] /= 1000
 
         # Raw cable length upper-bounds the length of the loaded graph
@@ -461,7 +460,7 @@ class Reader:
         for i, line in enumerate(content):
             if line.startswith("# OFFSET"):
                 parts = line.split()
-                offset = self._read_coord(parts[2:5])
+                offset = tuple(float(v) for v in parts[2:5])
             if not line.startswith("#") and len(line.strip()) > 0:
                 return content[i:], offset
         return [], offset
@@ -575,6 +574,8 @@ def raw_cable_length(swc_dict):
     float
     """
     ids, pids, xyz = swc_dict["id"], swc_dict["pid"], swc_dict["xyz"]
+    if len(ids) < 2:
+        return 0.0
     order = np.argsort(ids)
     parent = order[np.clip(np.searchsorted(ids[order], pids), 0, len(ids) - 1)]
     has_parent = ids[parent] == pids

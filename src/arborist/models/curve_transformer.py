@@ -12,7 +12,6 @@ segment's prediction.
 
 """
 
-import json
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -320,9 +319,8 @@ class CurveAutoencoder(nn.Module):
 
     @classmethod
     def load(cls, path, map_location=None):
-        checkpoint = torch.load(path, map_location=map_location, weights_only=True)
-        config = dict(checkpoint["config"])
-        config.pop("decoder_type", None)
-        model = cls(**config)
-        model.load_state_dict(checkpoint["state_dict"])
+        """Reconstructs a saved CurveAutoencoder from ``path``."""
+        ckpt = torch.load(path, map_location=map_location, weights_only=True)
+        model = cls(**ckpt["config"])
+        model.load_state_dict(ckpt["state_dict"])
         return model

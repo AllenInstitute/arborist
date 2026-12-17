@@ -346,20 +346,22 @@ class SkeletonGraph(rx.PyGraph):
             Maximum distance within which nodes are removed. Default is 5.0.
         """
         nodes = set()
-        while len(roots) > 0:
-            root = roots.pop()
-            queue = [(root, 0)]
+        for root in roots:
+            queue = deque([(root, 0.0)])
             visited = {root}
-            while len(queue) > 0:
-                i, dist_i = queue.pop()
-                visited.add(i)
+            while queue:
+                i, dist_i = queue.popleft()
                 for j in self.neighbors(i):
+                    if j in visited:
+                        continue
                     dist_j = dist_i + self.dist(i, j)
-                    if j not in visited and dist_j <= max_dist:
+                    if dist_j <= max_dist:
+                        visited.add(j)
                         queue.append((j, dist_j))
-                    elif j not in visited and self.degree(j) > 2:
+                    elif self.degree(j) > 2:
+                        visited.add(j)
                         queue.append((j, dist_i))
-            nodes = nodes.union(visited)
+            nodes.update(visited)
         self.remove_nodes_from(list(nodes))
 
     # --- Writer ---
@@ -636,18 +638,23 @@ class SkeletonGraph(rx.PyGraph):
         return rx.node_connected_component(self, root)
 
     def directed_path(self, start_node, next_node, max_depth=np.inf):
-        queue = [(next_node, 0)]
-        visited = [start_node, next_node]
-        while queue:
-            i, dist_i = queue.pop()
-            if self.degree(i) != 2:
-                return visited
-            for j in self.neighbors(i):
-                dist_j = dist_i + self.dist(i, j)
-                if dist_j < max_depth and j not in visited:
-                    queue.append((j, dist_j))
-                    visited.append(j)
-        return visited
+        """Traces a non-branching path starting from start_node->next_node."""
+        path = [start_node, next_node]
+        seen = {start_node, next_node}
+        curr, dist = next_node, 0.0
+        while self.degree(curr) == 2:
+            nxt = next(
+                (j for j in self.neighbors(curr) if j not in seen), None
+            )
+            if nxt is None:
+                break
+            dist += self.dist(curr, nxt)
+            if dist >= max_depth:
+                break
+            seen.add(nxt)
+            path.append(nxt)
+            curr = nxt
+        return path
 
     def dist(self, i, j):
         """
@@ -665,17 +672,20 @@ class SkeletonGraph(rx.PyGraph):
         return set().union(*(paths[t] for t in nodes[1:]))
 
     def find_nearby_branching_node(self, root, max_depth=16):
-        queue = [(root, 0)]
+        """Finds the closest branching node within max_depth microns."""
+        queue = deque([(root, 0.0)])
         visited = {root}
         while queue:
-            i, d_i = queue.pop(0)
+            i, d_i = queue.popleft()
             if self.degree(i) >= 3:
                 return i
             for j in self.neighbors(i):
+                if j in visited:
+                    continue
                 d_j = d_i + self.dist(i, j)
-                if j not in visited and d_j < max_depth:
-                    queue.append((j, d_j))
+                if d_j < max_depth:
                     visited.add(j)
+                    queue.append((j, d_j))
         return root
 
     def get_irreducible_edge(self, node):
@@ -782,12 +792,14 @@ class SkeletonGraph(rx.PyGraph):
             Maps each reachable node to its path distance from root.
         """
         dists = {root: 0.0}
-        queue = [(root, 0.0)]
+        queue = deque([(root, 0.0)])
         while queue:
-            i, dist_i = queue.pop()
+            i, dist_i = queue.popleft()
             for j in self.neighbors(i):
+                if j in dists:
+                    continue
                 dist_j = dist_i + self.dist(i, j)
-                if dist_j < max_dist and j not in dists:
+                if dist_j < max_dist:
                     dists[j] = dist_j
                     queue.append((j, dist_j))
         return dists
@@ -796,18 +808,23 @@ class SkeletonGraph(rx.PyGraph):
         """
         Gets the path emanating from a leaf up to max_depth microns.
         """
-        queue = [(leaf, 0)]
         path = [leaf]
-        while queue:
-            i, dist_i = queue.pop()
-            if self.degree(i) != 2 and dist_i > 0:
+        seen = {leaf}
+        curr, dist = leaf, 0.0
+        while True:
+            if curr != leaf and self.degree(curr) != 2:
                 return path
-            for j in self.neighbors(i):
-                dist_j = dist_i + self.dist(i, j)
-                if dist_j < max_depth and j not in path:
-                    queue.append((j, dist_j))
-                    path.append(j)
-        return path
+            nxt = next(
+                (j for j in self.neighbors(curr) if j not in seen), None
+            )
+            if nxt is None:
+                return path
+            dist += self.dist(curr, nxt)
+            if dist >= max_depth:
+                return path
+            seen.add(nxt)
+            path.append(nxt)
+            curr = nxt
 
     def path_length(self, path):
         """
