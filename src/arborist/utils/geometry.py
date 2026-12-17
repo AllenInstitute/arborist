@@ -85,7 +85,7 @@ def resample_curve_1d(pts, n_pts=None, s=None):
     dt = max(n_pts or len(pts), 5)
     k = min(3, len(pts) - 1)
     if k == 0:
-        return np.repeat(pts, n_pts, axis=0)
+        return np.repeat(pts, dt, axis=0)
     t = np.linspace(0, 1, dt)
     spline = fit_spline_1d(pts, k=k, s=s)
     return spline(t)
@@ -112,7 +112,7 @@ def resample_curve_3d(pts, n_pts=None, s=None):
     dt = max(n_pts or len(pts), 5)
     k = min(3, len(pts) - 1)
     if k == 0:
-        return np.repeat(pts, n_pts, axis=0)
+        return np.repeat(pts, dt, axis=0)
     spline_x, spline_y, spline_z = fit_spline_3d(pts, k=k, s=s)
     t = np.linspace(0, 1, dt)
     return np.column_stack((
