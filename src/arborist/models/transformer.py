@@ -15,8 +15,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class CheckpointMixin:
-    """Shared config + state_dict checkpoint serialization."""
+class BaseModel(nn.Module):
+    """Base nn.Module with config + state_dict checkpoint serialization."""
 
     def save(self, path):
         """Saves model config and weights to ``path``."""

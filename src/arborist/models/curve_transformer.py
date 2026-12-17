@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from arborist.models.transformer import CheckpointMixin, TransformerBlock
+from arborist.models.transformer import BaseModel, TransformerBlock
 
 # Decoder output size per step: 8 pts = 40um at a node spacing of 5um
 PTS_PER_STEP = 8
@@ -241,7 +241,7 @@ class AutoregressiveLSTMDecoder(nn.Module):
         return out.reshape(B, n_steps * self.pts_per_step, 3)
 
 
-class CurveAutoencoder(CheckpointMixin, nn.Module):
+class CurveAutoencoder(BaseModel):
 
     def __init__(
         self,

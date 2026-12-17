@@ -22,12 +22,12 @@ from arborist.models.graph_transformer import (
     SubtreeBatch,
     SubtreeGraphTransformer,
 )
-from arborist.models.transformer import CheckpointMixin
+from arborist.models.transformer import BaseModel
 
 POOLINGS = ("flat", "subtree")
 
 
-class Arborist(CheckpointMixin, nn.Module):
+class Arborist(BaseModel):
     """
     End-to-end neuron morphology encoder: CurveEncoder -> GraphTransformer
     ("flat" or "subtree") -> global root embedding and optional per-curve
@@ -185,7 +185,7 @@ class Arborist(CheckpointMixin, nn.Module):
         return self.encode(tree_samples)
 
 
-class ArboristEncoder(CheckpointMixin, nn.Module):
+class ArboristEncoder(BaseModel):
     """Wraps Arborist to read out one root embedding (B, embed_dim)."""
 
     def __init__(self, curve_latent_dim=64, **arborist_kwargs):
