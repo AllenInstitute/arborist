@@ -16,16 +16,9 @@ import numpy as np
 import pandas as pd
 import torch
 
+from arborist.utils.geometry import to_finite_diffs
 from arborist.utils.graph_utils import topological_decomposition
 from arborist.utils.util import write_json
-
-
-def _curve_diffs(xyz):
-    """Translates a curve to the origin and computes leading-zero diffs."""
-    out = xyz.copy()
-    out -= out[0]
-    out[-1:0:-1] -= out[-2::-1]
-    return out
 
 
 # --- Dataset Classes ---
@@ -62,7 +55,7 @@ class CurveDataset(Dataset):
         curve = self.node_xyz[self.paths[i]].copy()
         if self.transform:
             curve = self.transform(curve)
-        return _curve_diffs(curve)
+        return to_finite_diffs(curve)
 
     # --- Helpers ---
     def curve_lengths(self):
@@ -137,7 +130,7 @@ class GraphDataset(Dataset):
         if self.graph_transform:
             subgraph.node_xyz = self.graph_transform(subgraph.node_xyz)
         _, paths, topo_edge_index = topological_decomposition(subgraph)
-        curves = [_curve_diffs(subgraph.node_xyz[p]) for p in paths]
+        curves = [to_finite_diffs(subgraph.node_xyz[p]) for p in paths]
         return build_tree_sample(curves, topo_edge_index)
 
     def __len__(self):

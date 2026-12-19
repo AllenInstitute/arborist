@@ -637,24 +637,45 @@ class SkeletonGraph(rx.PyGraph):
         """
         return rx.node_connected_component(self, root)
 
-    def directed_path(self, start_node, next_node, max_depth=np.inf):
-        """Traces a non-branching path starting from start_node->next_node."""
-        path = [start_node, next_node]
-        seen = {start_node, next_node}
-        curr, dist = next_node, 0.0
+    def _bfs_within(self, root, max_dist):
+        """Yields (node, parent, dist) via BFS for dist < max_dist."""
+        node_xyz = self.node_xyz
+        queue = deque([(root, None, 0.0)])
+        visited = {root}
+        while queue:
+            i, parent, dist_i = queue.popleft()
+            yield i, parent, dist_i
+            xyz_i = node_xyz[i]
+            for j in self.neighbors(i):
+                if j in visited:
+                    continue
+                dist_j = dist_i + math.dist(xyz_i, node_xyz[j])
+                if dist_j < max_dist:
+                    visited.add(j)
+                    queue.append((j, i, dist_j))
+
+    def _trace_chain(self, start, nxt, max_depth=np.inf, dist=0.0):
+        """Follows a degree-2 chain from start -> nxt up to max_depth."""
+        path = [start, nxt]
+        seen = {start, nxt}
+        curr = nxt
         while self.degree(curr) == 2:
-            nxt = next(
+            cand = next(
                 (j for j in self.neighbors(curr) if j not in seen), None
             )
-            if nxt is None:
+            if cand is None:
                 break
-            dist += self.dist(curr, nxt)
+            dist += self.dist(curr, cand)
             if dist >= max_depth:
                 break
-            seen.add(nxt)
-            path.append(nxt)
-            curr = nxt
+            seen.add(cand)
+            path.append(cand)
+            curr = cand
         return path
+
+    def directed_path(self, start_node, next_node, max_depth=np.inf):
+        """Traces a non-branching path starting from start_node->next_node."""
+        return self._trace_chain(start_node, next_node, max_depth=max_depth)
 
     def dist(self, i, j):
         """
@@ -673,19 +694,9 @@ class SkeletonGraph(rx.PyGraph):
 
     def find_nearby_branching_node(self, root, max_depth=16):
         """Finds the closest branching node within max_depth microns."""
-        queue = deque([(root, 0.0)])
-        visited = {root}
-        while queue:
-            i, d_i = queue.popleft()
+        for i, _, _ in self._bfs_within(root, max_depth):
             if self.degree(i) >= 3:
                 return i
-            for j in self.neighbors(i):
-                if j in visited:
-                    continue
-                d_j = d_i + self.dist(i, j)
-                if d_j < max_depth:
-                    visited.add(j)
-                    queue.append((j, d_j))
         return root
 
     def get_irreducible_edge(self, node):
@@ -715,32 +726,16 @@ class SkeletonGraph(rx.PyGraph):
         return {i for i in map(int, self.node_indices()) if self.degree(i) != 2}
 
     def irreducible_paths(self):
-        """
-        Extracts non-branching paths between irreducible nodes.
-
-        Returns
-        -------
-        List[numpy.ndarray]
-            Each entry is an ordered array of node IDs forming a path between
-            two irreducible nodes, inclusive of both endpoints.
-        """
-        irreducible = {n for n in self.node_indices() if self.degree(n) != 2}
-        paths = []
-        visited_edges = set()
-        for source in irreducible:
+        """Extracts non-branching paths between irreducible nodes."""
+        paths, visited_edges = [], set()
+        for source in self.irreducible_nodes():
             for nb in self.neighbors(source):
                 edge = frozenset((source, nb))
                 if edge in visited_edges:
                     continue
+                path = self._trace_chain(source, nb)
                 visited_edges.add(edge)
-                path = [source, nb]
-                prev, curr = source, nb
-                while curr not in irreducible:
-                    nxt = next(n for n in self.neighbors(curr) if n != prev)
-                    edge = frozenset((curr, nxt))
-                    visited_edges.add(edge)
-                    path.append(nxt)
-                    prev, curr = curr, nxt
+                visited_edges.add(frozenset((path[-2], path[-1])))
                 paths.append(np.array(path, dtype=int))
         return paths
 
@@ -781,50 +776,18 @@ class SkeletonGraph(rx.PyGraph):
         return list(self.path_distances_within(root, max_dist).keys())
 
     def path_distances_within(self, root, max_dist):
-        """
-        Computes the along-skeleton distance from root to every node within
-        max_dist microns of it. The traversal never leaves the neighborhood,
-        unlike a shortest-path query over the whole component.
-
-        Returns
-        -------
-        Dict[int, float]
-            Maps each reachable node to its path distance from root.
-        """
-        dists = {root: 0.0}
-        queue = deque([(root, 0.0)])
-        while queue:
-            i, dist_i = queue.popleft()
-            for j in self.neighbors(i):
-                if j in dists:
-                    continue
-                dist_j = dist_i + self.dist(i, j)
-                if dist_j < max_dist:
-                    dists[j] = dist_j
-                    queue.append((j, dist_j))
-        return dists
+        """Computes along-skeleton BFS distance from root within max_dist."""
+        return {i: dist for i, _, dist in self._bfs_within(root, max_dist)}
 
     def path_from_leaf(self, leaf, max_depth=np.inf):
-        """
-        Gets the path emanating from a leaf up to max_depth microns.
-        """
-        path = [leaf]
-        seen = {leaf}
-        curr, dist = leaf, 0.0
-        while True:
-            if curr != leaf and self.degree(curr) != 2:
-                return path
-            nxt = next(
-                (j for j in self.neighbors(curr) if j not in seen), None
-            )
-            if nxt is None:
-                return path
-            dist += self.dist(curr, nxt)
-            if dist >= max_depth:
-                return path
-            seen.add(nxt)
-            path.append(nxt)
-            curr = nxt
+        """Gets the path emanating from a leaf up to max_depth microns."""
+        nxt = next(iter(self.neighbors(leaf)), None)
+        if nxt is None:
+            return [leaf]
+        d = self.dist(leaf, nxt)
+        if d >= max_depth:
+            return [leaf]
+        return self._trace_chain(leaf, nxt, max_depth=max_depth, dist=d)
 
     def path_length(self, path):
         """
@@ -858,44 +821,18 @@ class SkeletonGraph(rx.PyGraph):
             return path_ij[::-1] + path_ik[1:]
 
     def rooted_subgraph(self, root, radius):
-        """
-        Gets a rooted subgraph within radius microns via BFS.
-
-        Parameters
-        ----------
-        root : int
-            Root node ID.
-        radius : float
-            Depth in microns.
-
-        Returns
-        -------
-        SkeletonGraph
-        """
+        """Gets a rooted subgraph within radius microns via BFS."""
         subgraph = self._empty_like()
-        subgraph.add_node(None)  # root gets index 0
-        idxs = [root]
-        node_mapping = {root: 0}
-        queue = deque([(root, 0.0)])
-        visited = {root}
-        node_xyz = self.node_xyz
-        while queue:
-            i, dist_i = queue.popleft()
-            xyz_i = node_xyz[i]
-            for j in self.neighbors(i):
-                if j in visited:
-                    continue
-                dist_j = dist_i + math.dist(xyz_i, node_xyz[j])
-                if dist_j < radius:
-                    new_idx = subgraph.add_node(None)
-                    node_mapping[j] = new_idx
-                    subgraph.add_edge(node_mapping[i], new_idx, None)
-                    queue.append((j, dist_j))
-                    visited.add(j)
-                    idxs.append(j)
+        idxs, node_mapping = [], {}
+        for node, parent, _ in self._bfs_within(root, radius):
+            idx = subgraph.add_node(None)
+            node_mapping[node] = idx
+            if parent is not None:
+                subgraph.add_edge(node_mapping[parent], idx, None)
+            idxs.append(node)
         idxs = np.array(idxs, dtype=int)
         subgraph.node_feats = {k: v[idxs] for k, v in self.node_feats.items()}
-        subgraph.node_xyz = node_xyz[idxs]
+        subgraph.node_xyz = self.node_xyz[idxs]
         if hasattr(self, "node_component_id") and len(self.node_component_id):
             subgraph.node_component_id = self.node_component_id[idxs]
             cid = int(self.node_component_id[root])

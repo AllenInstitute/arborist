@@ -22,29 +22,12 @@ from arborist.models.graph_transformer import (
     SubtreeBatch,
     SubtreeGraphTransformer,
 )
+from arborist.models.transformer import BaseModel
 
 POOLINGS = ("flat", "subtree")
 
 
-class _CheckpointMixin:
-    """Shared config + state_dict checkpoint serialization."""
-
-    def save(self, path):
-        """Saves model config and weights to ``path``."""
-        torch.save(
-            {"config": self.config, "state_dict": self.state_dict()}, path
-        )
-
-    @classmethod
-    def load(cls, path, map_location=None):
-        """Reconstructs a saved model from ``path``."""
-        ckpt = torch.load(path, map_location=map_location, weights_only=True)
-        model = cls(**ckpt["config"])
-        model.load_state_dict(ckpt["state_dict"])
-        return model
-
-
-class Arborist(_CheckpointMixin, nn.Module):
+class Arborist(BaseModel):
     """
     End-to-end neuron morphology encoder: CurveEncoder -> GraphTransformer
     ("flat" or "subtree") -> global root embedding and optional per-curve
@@ -202,7 +185,7 @@ class Arborist(_CheckpointMixin, nn.Module):
         return self.encode(tree_samples)
 
 
-class ArboristEncoder(_CheckpointMixin, nn.Module):
+class ArboristEncoder(BaseModel):
     """Wraps Arborist to read out one root embedding (B, embed_dim)."""
 
     def __init__(self, curve_latent_dim=64, **arborist_kwargs):
