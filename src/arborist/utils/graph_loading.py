@@ -66,10 +66,14 @@ class GraphLoader:
         # itself (~1 ms per SWC), so SWCs are dispatched in chunks.
         irreducibles = deque()
         with ProcessPoolExecutor() as executor:
-            chunksize = max(1, min(256, len(swc_dicts) // (8 * executor._max_workers)))
+            chunksize = max(
+                1, min(256, len(swc_dicts) // (8 * executor._max_workers))
+            )
             results = executor.map(self.load, swc_dicts, chunksize=chunksize)
             if self.verbose:
-                results = tqdm(results, total=len(swc_dicts), desc="Load Graphs")
+                results = tqdm(
+                    results, total=len(swc_dicts), desc="Load Graphs"
+                )
             for result in results:
                 if result:
                     irreducibles.append(result)
@@ -135,7 +139,8 @@ class GraphLoader:
             attrs["type"].append(node_type[j])
             attrs["xyz"].append(xyz[j])
 
-            if graph.degree[j] != 2:
+            # Keep soma annotations as explicit nodes, even inside a chain.
+            if graph.degree[j] != 2 or node_type[j] == 1:
                 cable_length += edge_length
                 irr_nodes.add(j)
                 attrs = _to_numpy(attrs)
@@ -159,14 +164,24 @@ class GraphLoader:
         return None
 
     def _resample_edge(self, graph, attrs, edge, n_pts):
+        """Resample a neurite while keeping annotated soma endpoints fixed."""
+        # Do not insert artificial markers between adjacent soma samples.
+        labels = attrs["type"]
+        if len(labels) == 2 and labels[0] == labels[1] == 1:
+            return
+
         attrs["xyz"] = geometry.resample_curve_3d(attrs["xyz"], n_pts=n_pts)
         attrs["radius"] = geometry.resample_curve_1d(attrs["radius"], n_pts)
         attrs["type"] = _resample_labels(attrs["type"], len(attrs["xyz"]))
-        graph.graph["xyz"][edge[0]] = attrs["xyz"][0]
-        graph.graph["xyz"][edge[1]] = attrs["xyz"][-1]
+
+        # Smoothing must not move a soma away from its annotated position.
+        for node, k in zip(edge, (0, -1)):
+            if labels[k] != 1:
+                graph.graph["xyz"][node] = attrs["xyz"][k]
 
 
 # --- Helpers ---
+
 
 def count_nodes(irr_list):
     """Counts the total number of dense nodes across all irreducible dicts."""
@@ -188,8 +203,7 @@ def find_leaf(graph):
 
 def prune_branches(graph, depth):
     """
-    Removes branches shorter than ``depth`` microns from leaf to the nearest
-    branching node.
+    Removes short terminal branches unless they contain a soma.
     """
     xyz = graph.graph["xyz"]
     changed = True
@@ -199,7 +213,7 @@ def prune_branches(graph, depth):
             branch, length = [leaf], 0
             for i, j in nx.dfs_edges(graph, source=leaf):
                 length += np.linalg.norm(xyz[i] - xyz[j])
-                if length > depth:
+                if length > depth or graph.graph["type"][i] == 1:
                     break
                 if graph.degree(j) == 2:
                     branch.append(j)
@@ -217,8 +231,14 @@ def _resample_labels(labels, n_pts):
     neighbor rather than spline-interpolated like radius and xyz, which would
     invent codes that never appeared in the SWC file.
     """
-    idxs = np.rint(np.linspace(0, len(labels) - 1, n_pts))
-    return labels[idxs.astype(int)]
+    idxs = np.rint(np.linspace(0, len(labels) - 1, n_pts)).astype(int)
+
+    # Only endpoints can be somas. Interior samples belong to the neurite.
+    if labels[0] == 1:
+        idxs[1:-1] = np.maximum(idxs[1:-1], 1)
+    if labels[-1] == 1:
+        idxs[1:-1] = np.minimum(idxs[1:-1], len(labels) - 2)
+    return labels[idxs]
 
 
 def _set_node_attrs(graph, nodes):
